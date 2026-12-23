@@ -134,10 +134,10 @@ const DROP = 0.075;
 
 /** Box-magazine swap: tilt, drop the mag, fetch another from the belt, seat it, rack the handle. */
 const MAG_RELOAD: Clip = (() => {
-  // Brought up and in a little, the magazine well turned toward the eye: the change is seen, the middle of the view stays clear.
-  const tilt: GunOffset = [-0.012, 0.038, -0.05, 0.2, 0.05, -0.36];
+  // Kept low at the side with the muzzle down, the magazine well turned toward the eye: the change is seen below the middle of the view.
+  const tilt: GunOffset = [0.014, -0.004, -0.03, -0.07, 0.02, -0.36];
   // Rolled toward the support hand, so the handle shows at the back of the gun.
-  const rack: GunOffset = [0.012, 0.012, -0.06, 0.12, -0.02, 0.42];
+  const rack: GunOffset = [0.02, -0.016, -0.05, -0.06, -0.02, 0.42];
   const hold: HandKey<LeftPose> = { pose: "charge" }, pulled: HandKey<LeftPose> = { pose: "charge", pull: CHARGE_PULL };
   return {
     gun: [
@@ -169,9 +169,9 @@ const ROUND_LOOPS: HandKey<LeftPose> = { pose: "shell", pouch: 0.45, clear: 0.05
 const BELT: HandKey<LeftPose> = { pose: "support", belt: true };
 
 const REVOLVER_RELOAD: Clip = (() => {
-  // Muzzle up but low at the side of the view: both hands end up below the cylinder, so neither
+  // Muzzle up a little, low at the side of the view: both hands end up below the cylinder, so neither
   // hides it, and neither gets in the way of the fight.
-  const tilt: GunOffset = [0.03, -0.035, -0.06, 0.62, -0.08, 0.15];
+  const tilt: GunOffset = [0.035, -0.055, -0.05, 0.13, -0.03, 0.15];
   const gun: Keys<GunOffset> = [[0, REST], [0.09, tilt]];
   const left: Keys<HandKey<LeftPose>> = [[0, BELT]];
   const shell: Keys<number> = [];
@@ -213,7 +213,7 @@ const RELOAD_RACK = [0.94, 0.98] as const;
 export const SHOTGUN_RELOAD_CUES = { shells: SHELLS.map((s) => s + SHELL_SEAT), rack: RELOAD_RACK };
 
 const SHOTGUN_RELOAD: Clip = (() => {
-  const tilt: GunOffset = [0, 0.028, -0.03, 0.17, 0.05, -0.55];
+  const tilt: GunOffset = [0.016, -0.006, -0.02, -0.06, 0.02, -0.55];
   const gun: Keys<GunOffset> = [[0, REST], [0.1, tilt]];
   const left: Keys<HandKey<LeftPose>> = [[0, SUPPORT]];
   const shell: Keys<number> = [];
@@ -238,7 +238,7 @@ const SHOTGUN_PUMP: Clip = {
 };
 
 const SNIPER_RELOAD: Clip = (() => {
-  const tilt: GunOffset = [-0.045, 0.025, -0.1, 0.15, 0.15, 0.36];
+  const tilt: GunOffset = [-0.012, -0.012, -0.07, -0.06, 0.06, 0.36];
   return {
     gun: [[0, REST], [0.08, tilt], [0.15, nudge(tilt, 0, 0, 0.008)], [0.2, tilt], [0.6, tilt],
       [0.64, nudge(tilt, 0, 0.01, 0, 0.05)], [0.68, tilt], [0.78, nudge(tilt, 0, 0, -0.006)], [0.9, tilt], [1, REST]],
