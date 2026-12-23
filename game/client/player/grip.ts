@@ -8,6 +8,9 @@ import baked from "../../shared/generated/grips.json";
  * After changing a gun model, the soldier's hands or a hold: npx tsx scripts/dev/grip-bake.ts
  */
 
+/** What the hands can hold. A grenade is held in the right hand; the left pinches the ring of its pin. */
+export type HeldId = WeaponId | "grenade";
+
 /** What a hand pose is attached to: the gun itself, or a piece that moves while handling it. */
 export type HandFrame = "gun" | "mag" | "pump" | "bolt" | "shell";
 
@@ -39,7 +42,7 @@ export interface BakedGrip {
   left: Partial<Record<LeftPose, BakedHand>>;
 }
 
-const cache = new Map<WeaponId, GripPose>();
+const cache = new Map<HeldId, GripPose>();
 
 /** A gun with no baked hold yet: hands at its origin, fingers left as the animation has them. */
 const unposed = (): HandPose => ({ matrix: new THREE.Matrix4(), frame: "gun", fingers: [] });
@@ -56,10 +59,10 @@ function unpackSide<P extends string>(hands: Partial<Record<P, BakedHand>>) {
   return out;
 }
 
-export function gripPose(weapon: WeaponId): GripPose {
+export function gripPose(weapon: HeldId): GripPose {
   let pose = cache.get(weapon);
   if (pose) return pose;
-  const grip = (baked as unknown as Partial<Record<WeaponId, BakedGrip>>)[weapon];
+  const grip = (baked as unknown as Partial<Record<HeldId, BakedGrip>>)[weapon];
   if (grip) {
     const right = unpackSide(grip.right), left = unpackSide(grip.left);
     pose = {

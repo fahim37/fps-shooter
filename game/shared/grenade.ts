@@ -1,26 +1,18 @@
-import type RAPIER_NS from "@dimforge/rapier3d-compat";
-import { GRAVITY, SPRINT_SPEED } from "./constants";
+import { GRAVITY, SPRINT_SPEED, TICK_RATE } from "./constants";
 import { GRENADE } from "./weapons";
-import { GROUP_GRENADE, type Rapier, type World } from "./physics";
+import { QUERY_WORLD, type World } from "./physics";
 
 type Vec3 = [number, number, number];
 
-/** The server's grenade body. The map's colliders keep Rapier's defaults (friction 0.5, no bounce). */
-export const GRENADE_BODY = { radius: 0.07, restitution: 0.38, friction: 0.7, angularDamping: 1.5, density: 3 };
+/** Radius (m) of the ball a grenade flies, bounces and rolls as. */
+export const GRENADE_RADIUS = 0.07;
 /** Share of the thrower's speed along the aim added to a full throw, and what being off the ground adds (m/s). */
 const RUN_CARRY = 0.4;
 const AIR_BONUS = 2;
 /** Share of the thrower's motion a dropped grenade keeps. */
 const DROP_CARRY = 0.9;
-/**
- * Air drag (1/s) once a grenade has struck something, on the server's body and in the aiming arc:
- * it stops close to where it lands instead of bouncing and rolling on.
- */
-export const LANDED_DAMPING = 3;
-/** Impact (m/s, see impactSpeed) that counts as having landed. */
-export const LANDED_MIN_IMPACT = 1.5;
-/** Physics steps per second for grenades (Rapier's default step). */
-export const GRENADE_STEP_HZ = 60;
+/** Steps of a grenade's flight per second: one per server tick. */
+export const GRENADE_STEP_HZ = TICK_RATE;
 
 /**
  * Launch velocity of a grenade thrown along `dir` at `power` (lob..1) by a player moving at `vel`.
@@ -52,116 +44,112 @@ export function blastDistance(at: Vec3, points: Vec3[], reaches: (point: Vec3) =
   return nearest;
 }
 
-/** Speed (m/s) a body lost to something other than gravity over `seconds`: how hard it hit. */
-export function impactSpeed(before: Vec3, after: Vec3, seconds: number) {
-  return Math.hypot(after[0] - before[0], after[1] - before[1] + GRAVITY * seconds, after[2] - before[2]);
-}
+/** The map's surface nearest to a point: how far off it is, and which way from it the point lies. */
+export type NearestSurface = (p: Vec3) => { distance: number; normal: Vec3 };
 
-/** The grenade as the server simulates it: a small, heavy ball that bounces a little and rolls. */
-export function createGrenadeBody(R: Rapier, world: World, origin: Vec3, vel: Vec3): RAPIER_NS.RigidBody {
-  const body = world.createRigidBody(
-    R.RigidBodyDesc.dynamic()
-      .setTranslation(...origin)
-      .setLinvel(...vel)
-      .setAngularDamping(GRENADE_BODY.angularDamping)
-      .setLinearDamping(GRENADE.linearDamping)
-      .setCcdEnabled(true),
-  );
-  world.createCollider(
-    R.ColliderDesc.ball(GRENADE_BODY.radius).setRestitution(GRENADE_BODY.restitution).setFriction(GRENADE_BODY.friction)
-      .setDensity(GRENADE_BODY.density).setCollisionGroups(GROUP_GRENADE),
-    body,
-  );
-  return body;
-}
-
-export type SurfaceCast = (from: Vec3, dir: Vec3, distance: number) => { distance: number; normal: Vec3 } | null;
-
-export interface GrenadeFlight {
-  /** Ball centers, one per physics step, from the hand to the blast. */
-  points: Vec3[];
-  /** Index into `points` of the first impact, or -1 if it goes off in the air; and that surface. */
-  impact: number;
-  impactNormal: Vec3 | null;
-  /** Where it explodes when the fuse runs out. */
-  end: Vec3;
-  /** Surface it rests on or last touched at the end; null when it bursts in the air. */
-  normal: Vec3 | null;
+export function nearestSurface(world: World): NearestSurface {
+  return ([x, y, z]) => {
+    const hit = world.projectPoint({ x, y, z }, true, undefined, QUERY_WORLD);
+    if (!hit) return { distance: Infinity, normal: [0, 1, 0] };
+    const nx = x - hit.point.x, ny = y - hit.point.y, nz = z - hit.point.z, distance = Math.hypot(nx, ny, nz);
+    return distance > 1e-6 ? { distance, normal: [nx / distance, ny / distance, nz / distance] } : { distance: 0, normal: [0, 1, 0] };
+  };
 }
 
 const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const add = (a: Vec3, b: Vec3, k = 1): Vec3 => [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k];
+const scale = (a: Vec3, k: number): Vec3 => [a[0] * k, a[1] * k, a[2] * k];
+const length = (a: Vec3) => Math.hypot(a[0], a[1], a[2]);
 
-// Contact behavior measured from the server's Rapier bodies (see server/grenade.test.ts).
-// Rapier averages each pair's restitution with the map's 0.
-const BOUNCE = GRENADE_BODY.restitution / 2;
-/** Impacts slower than this (m/s, along the normal) settle instead of bouncing. */
-const BOUNCE_MIN_SPEED = 2.5;
-/** Share of the speed along the surface kept through a bounce, and when settling into a roll. */
-const IMPACT_KEEP = 0.65;
-const SETTLE_KEEP = 0.55;
-/** A rolling ball slows at this rate (1/s): air drag plus the spin's damping, through friction. */
-const ROLL_DAMPING = 0.55;
+/** Share of the speed into a surface that comes back out of it: a frag is heavy and barely bounces. */
+const BOUNCE = 0.28;
+/** Impacts slower than this (m/s, into the surface) settle instead of bouncing. */
+const BOUNCE_MIN_SPEED = 1.3;
+/**
+ * What an impact takes of the speed along the surface: up to this share of it, as the grip turns
+ * sliding into tumbling, but no more than `GRIP` times the blow. A glancing hit keeps nearly all.
+ */
+const SCRUB = 0.6;
+const GRIP = 0.9;
+/** On the ground it slows at this rate (1/s), and by this much (m/s²) whatever its speed, so it lies still on a gentle slope. */
+const ROLL_DAMPING = 3;
+const ROLL_RESIST = 4;
+/** Flatter than this (up part of the normal) is ground to roll on; anything steeper it slides off. */
+const GROUND = 0.7;
+/** With something this close it moves no further at a time (m): less than its radius, so it cannot pass through. */
+const HOP = 0.06;
 
 /**
- * Predicts a grenade's flight until its fuse runs out: `fuseSeconds` left after it leaves the
- * hand. Simple contact rules calibrated against Rapier stand in for the physics engine (a full
- * simulation costs too much to run every frame for the aiming arc); `cast` returns the first map
- * surface along a segment.
+ * A live grenade: a ball under gravity that bounces a little and rolls to a stop. The server flies
+ * the real one and the client draws the aiming arc with the same `stepGrenade`, so it goes where the
+ * arc says.
  */
-export function grenadeFlight(origin: Vec3, vel: Vec3, fuseSeconds: number, cast: SurfaceCast): GrenadeFlight {
-  const dt = 1 / GRENADE_STEP_HZ, r = GRENADE_BODY.radius;
-  const airDrag = 1 / (1 + dt * GRENADE.linearDamping), landedDrag = 1 / (1 + dt * LANDED_DAMPING);
-  const rollDrag = 1 / (1 + dt * ROLL_DAMPING);
-  const points: Vec3[] = [origin];
-  let p = origin, v = vel, rolling = false;
-  let impact = -1, impactNormal: Vec3 | null = null, normal: Vec3 | null = null;
+export interface GrenadeBall {
+  p: Vec3; v: Vec3;
+  /** On the ground and no longer bouncing. */
+  rolling: boolean;
+  /** The surface it last struck. */
+  normal: Vec3 | null;
+}
 
-  const collide = (n: Vec3) => {
-    const vn = dot(v, n);
-    if (vn >= 0) return;
-    const along = add(v, n, -vn);
-    const ground = n[1] > 0.7;
-    if (-vn > BOUNCE_MIN_SPEED) {
-      v = add([along[0] * IMPACT_KEEP, along[1] * IMPACT_KEEP, along[2] * IMPACT_KEEP], n, -vn * BOUNCE);
-    } else {
-      const keep = ground && !rolling ? SETTLE_KEEP : 1;
-      v = [along[0] * keep, along[1] * keep, along[2] * keep];
-      if (ground) rolling = true;
-    }
-    normal = n;
-    if (impact < 0) { impact = points.length; impactNormal = n; }
-  };
+export const throwBall = (origin: Vec3, vel: Vec3): GrenadeBall => ({ p: origin, v: vel, rolling: false, normal: null });
+export const isStill = (g: GrenadeBall) => g.rolling && length(g.v) === 0;
 
-  const steps = Math.max(1, Math.round(fuseSeconds * GRENADE_STEP_HZ));
-  for (let i = 0; i < steps; i++) {
-    const air = impact < 0 ? airDrag : landedDrag, drag = rolling ? air * rollDrag : air;
-    v = [v[0] * drag, (v[1] - GRAVITY * dt) * drag, v[2] * drag];
-    // Rolling: the ground under the ball holds it up, until it rolls off an edge.
-    if (rolling) {
-      const below = cast(p, [0, -1, 0], r + 0.05);
-      if (below) {
-        collide(below.normal);
-        p = [p[0], p[1] + (r - below.distance) * Math.max(0, below.normal[1]), p[2]];
-      } else rolling = false;
+/** Moves a grenade on by one step. Returns how hard (m/s) it struck something, 0 if it didn't. */
+export function stepGrenade(g: GrenadeBall, nearest: NearestSurface): number {
+  // The map never moves: once still, it stays.
+  if (isStill(g)) return 0;
+  let left = 1 / GRENADE_STEP_HZ, struck = 0;
+  g.v = scale(g.v, 1 - GRENADE.linearDamping * left);
+  g.rolling = false;
+  let clear = nearest(g.p).distance - GRENADE_RADIUS;
+  while (left > 1e-6) {
+    // As far as nothing can be in the way, or to the end of the step.
+    const far = length(add(scale(g.v, left), [0, -GRAVITY, 0], left * left / 2));
+    const t = far > Math.max(clear, HOP) ? left * Math.max(clear, HOP) / far : left;
+    g.p = [g.p[0] + g.v[0] * t, g.p[1] + (g.v[1] - GRAVITY * t / 2) * t, g.p[2] + g.v[2] * t];
+    g.v = [g.v[0], g.v[1] - GRAVITY * t, g.v[2]];
+    left -= t;
+    const { distance, normal: n } = nearest(g.p);
+    clear = distance - GRENADE_RADIUS;
+    if (clear >= 0) continue;
+    g.p = add(g.p, n, -clear);
+    clear = 0;
+    g.normal = n;
+    const vn = dot(g.v, n);
+    if (vn >= 0) continue;
+    const along = add(g.v, n, -vn), slide = length(along), bounces = -vn > BOUNCE_MIN_SPEED;
+    let kept = slide;
+    if (bounces) {
+      kept -= Math.min(SCRUB * slide, GRIP * (1 + BOUNCE) * -vn);
+      struck = Math.max(struck, -vn);
+    } else if (n[1] > GROUND) {
+      g.rolling = true;
+      kept = Math.max(0, kept - (kept * ROLL_DAMPING + ROLL_RESIST) * t);
     }
-    // Sweep along the motion, stopping at the first surface.
-    let remaining = dt;
-    for (let k = 0; k < 2 && remaining > 1e-6; k++) {
-      const speed = Math.hypot(v[0], v[1], v[2]);
-      if (speed < 1e-4) break;
-      const dir: Vec3 = [v[0] / speed, v[1] / speed, v[2] / speed];
-      const travel = speed * remaining;
-      const hit = cast(p, dir, travel + r * 4);
-      const facing = hit ? -dot(dir, hit.normal) : 0;
-      // The ball touches a surface once its center is a radius from it.
-      const free = hit && facing > 1e-3 ? hit.distance - r / Math.max(facing, 0.25) : Infinity;
-      if (free >= travel) { p = add(p, dir, travel); break; }
-      p = add(p, dir, Math.max(0, free));
-      remaining -= Math.max(0, free) / speed;
-      collide(hit!.normal);
-    }
-    points.push(p);
+    g.v = add(slide > 1e-6 ? scale(along, kept / slide) : [0, 0, 0], n, bounces ? -vn * BOUNCE : 0);
   }
-  return { points, impact, impactNormal, end: p, normal: rolling ? normal : null };
+  return struck;
+}
+
+export interface GrenadeFlight {
+  /** Ball centers, one per step, from the hand until it blows up or lies still. */
+  points: Vec3[];
+  /** Index into `points` of the first impact, or -1 if there is none; and that surface. */
+  impact: number;
+  impactNormal: Vec3 | null;
+  /** Off the ground at the last point. */
+  airborne: boolean;
+}
+
+/** A grenade's flight, `seconds` of it, from the hand: for the aiming arc, and for your own throw until the server has it. */
+export function grenadeFlight(origin: Vec3, vel: Vec3, seconds: number, nearest: NearestSurface): GrenadeFlight {
+  const ball = throwBall(origin, vel), points: Vec3[] = [origin];
+  let impact = -1, impactNormal: Vec3 | null = null;
+  for (let i = Math.max(1, Math.round(seconds * GRENADE_STEP_HZ)); i > 0 && !isStill(ball); i--) {
+    stepGrenade(ball, nearest);
+    points.push(ball.p);
+    if (impact < 0 && ball.normal) { impact = points.length - 1; impactNormal = ball.normal; }
+  }
+  return { points, impact, impactNormal, airborne: !ball.rolling };
 }

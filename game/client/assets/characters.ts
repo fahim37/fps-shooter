@@ -21,12 +21,19 @@ export interface CharacterTemplate {
   /** Clips restricted to lower-body / upper-body bones for layering. */
   lower: Map<ClipName, THREE.AnimationClip>;
   upper: Map<ClipName, THREE.AnimationClip>;
+  /** The arms first person shows (matches only). */
+  viewArms?: ViewArmsModel;
 }
+
+/** First-person arms, both in one mesh: each arm in its own hand bone's rest frame (m), skinned to `bones` in order. */
+export interface ViewArmsModel { geometry: THREE.BufferGeometry; material: THREE.MeshStandardMaterial; bones: string[] }
 
 /** The one playable character, the tactical soldier (scripts/assets/soldier.ts). */
 const MODEL = "/models/soldier.glb";
 /** The lobby shows it up close, so it gets the full-detail build. */
 const LOBBY_MODEL = "/models/soldier_hq.glb";
+/** Our own glove and sleeve for first person (scripts/assets/viewarms.ts). */
+const VIEW_ARMS_MODEL = "/models/viewarms.glb";
 
 let template: Promise<CharacterTemplate> | null = null;
 let lobbyTemplate: Promise<CharacterTemplate> | null = null;
@@ -65,12 +72,32 @@ export function loadCharacter() {
     loadGLTF("/models/anims.glb"),
     // Emotes reuse the lobby's showoff clips (usually cached from the lobby already).
     loadGLTF("/models/lobby-anims.glb"),
-  ]).then(([character, anims, lobby]) => {
+    loadGLTF(VIEW_ARMS_MODEL),
+  ]).then(([character, anims, lobby, arms]) => {
     const animPelvis = findBone(anims.scene, "pelvis")!.position.clone();
     const names = new Set(anims.animations.map((clip) => clip.name));
     const clips = [...anims.animations, ...lobby.animations.filter((clip) => !names.has(clip.name))];
-    return makeTemplate(character.scene, clips, animPelvis);
+    return { ...makeTemplate(character.scene, clips, animPelvis), viewArms: viewArmsModel(arms.scene) };
   }));
+}
+
+function viewArmsModel(scene: THREE.Object3D): ViewArmsModel {
+  scene.updateMatrixWorld(true);
+  let mesh: THREE.Mesh | undefined;
+  scene.traverse((o) => { if (!mesh && (o as THREE.Mesh).isMesh) mesh = o as THREE.Mesh; });
+  const src = mesh!.geometry, geometry = new THREE.BufferGeometry();
+  // Back to plain floats: the packed positions only make sense under the node's own transform.
+  for (const [name, a] of Object.entries(src.attributes) as [string, THREE.BufferAttribute][]) {
+    if (name === "skinIndex") { geometry.setAttribute(name, a); continue; }
+    const f = new Float32Array(a.count * a.itemSize);
+    for (let i = 0; i < a.count; i++) for (let k = 0; k < a.itemSize; k++) f[i * a.itemSize + k] = a.getComponent(i, k);
+    geometry.setAttribute(name, new THREE.BufferAttribute(f, a.itemSize));
+  }
+  geometry.setIndex(src.getIndex());
+  geometry.applyMatrix4(mesh!.matrixWorld);
+  let holder: THREE.Object3D | null = mesh!;
+  while (holder && !holder.userData.bones) holder = holder.parent;
+  return { geometry, material: mesh!.material as THREE.MeshStandardMaterial, bones: holder!.userData.bones as string[] };
 }
 
 function findBone(root: THREE.Object3D, name: string) {
@@ -125,7 +152,7 @@ function filterClip(clip: THREE.AnimationClip, keep: (bone: string) => boolean) 
 const teamMaterials = new Map<string, THREE.Material>();
 
 /** The soldier tinted per team: the albedo's alpha marks the cloth (jacket, trousers, helmet cover). */
-function outfitMaterial(src: THREE.MeshStandardMaterial, team: number) {
+export function outfitMaterial(src: THREE.MeshStandardMaterial, team: number) {
   const key = `${src.uuid}:${team}`;
   let m = teamMaterials.get(key);
   if (!m) {

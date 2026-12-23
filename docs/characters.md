@@ -22,6 +22,17 @@ The four bags hanging off the source model's belt (dangle bones Pouch1-4) are le
 - 1024px WebP textures, welded geometry, Meshopt compression, and conservative accessory simplification (55% target, 0.1% mesh-radius error limit, borders locked). Faces, hands and first-person arms are not simplified.
 - Gameplay ships 26 selected clips; the lobby separately ships four clips (about 87 KB). Unused animation tracks and keyframes are removed.
 
+## Movement (third person)
+
+What a body does is worked out from what every client already receives (position, aim, speed, direction, stance); nothing is sent for it and nothing moves the player.
+
+- `game/client/player/locomotion.ts`: which leg clips play and where in the stride they are, the hips' direction, lean, landing dip. Numbers only, unit tested.
+- `footing.ts`: standing feet stay planted and step round after a turn, one at a time.
+- `posture.ts`: puts that on the skeleton. The clips' feet are re-placed (stride length, direction, height) and the legs solved to them; the chest works against the hips; the head stays where the shared hitboxes expect it.
+- `bodyCarry.ts`: where each weapon is carried, and the free hand.
+
+`npx tsx scripts/dev/fpp-sheet.ts` with `solo=1` films it; `play=0.5,speed,5.7;1.5,speed,0;1.5,turn,1.6;2,jump` scripts starts, stops, turns and jumps. After a change run `scripts/dev/hit-accuracy.ts`: the drawn body is what gets shot at.
+
 ## Rebuild
 
 Put `Mark_1_Olive_IdlePose.fbx` (from the download's `source/Mark_1.zip`) and the `textures/` folder at `assets-raw/soldier`, then run `npx tsx scripts/import-assets.ts soldier`. It writes `public/models/soldier.glb` (simplified part by part: the 26,500-triangle helmet keeps a tenth) and `public/models/soldier_hq.glb` (no simplifying). Each packs the 12 materials into a body atlas and an arms atlas (albedo with the team-tint mask in alpha, normal, occlusion/roughness/metal).

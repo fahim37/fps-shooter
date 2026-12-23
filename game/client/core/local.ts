@@ -3,7 +3,7 @@ import { Mover, newMoveState, type MoveState } from "../../shared/movement";
 import { raycastWorld, type Rapier, type World } from "../../shared/physics";
 import { aimDir, spreadDir, zoomSensitivity } from "../../shared/aim";
 import { WEAPONS, GRENADE, SCOPE_UP, currentSpread, fireIntervalMs, reloadClipAt, reloadMs, reloadNeed, reloadSkip, reloadedRounds, type MeleeId, type WeaponId } from "../../shared/weapons";
-import { bladeCues, cutContact, drawSeconds, inspectSeconds, swingSeconds } from "../player/handling";
+import { bladeCues, cutContact, cutSeconds, drawSeconds, inspectSeconds, nextSwing, swingSeconds } from "../player/handling";
 import { quickScope } from "../player/quickScope";
 import { grenadeVelocity } from "../../shared/grenade";
 import { EYE_HEIGHT, CROUCH_EYE_HEIGHT, SLIDE_EYE_HEIGHT, GRENADES_PER_LIFE, JUMP_BUFFER_MS, SPRINT_SPEED } from "../../shared/constants";
@@ -15,6 +15,7 @@ import { audio } from "./audio";
 import { ShotCadence } from "./cadence";
 import { RenderMotion } from "./motion";
 import { useLoadout } from "../loadout";
+import { THROW_RELEASE } from "../player/grenadeHold";
 import { OPTICS, RED_DOT_UP, opticFov } from "../../shared/optics";
 import { LEAN_RATE, LEAN_ROLL, clampLean, leanOffset } from "../../shared/lean";
 import { EMOTES, type EmoteId } from "../../shared/showcase";
@@ -33,8 +34,6 @@ function onStone(x: number, z: number, y: number) {
 
 /** A throw's swing and follow-through take 1 / this seconds. */
 const THROW_ANIM_RATE = 2.4;
-/** Share of a throw's animation at which the grenade leaves the hand. */
-export const THROW_RELEASE = 0.14;
 /** A sprint widens the view this much (degrees): in third person, in first person; a slide adds more. */
 const TPP_SPRINT_FOV = 5;
 const FPP_SPRINT_FOV = 2.5;
@@ -155,9 +154,9 @@ export class LocalPlayer {
   /** Jump was held last frame; a press shortly before landing still jumps on landing. */
   private jumpHeld = false;
   private jumpBufferUntil = 0;
-  private bobPhase = 0;
+  /** Steps walked so far: a foot comes down at every whole one. */
+  private steps = 0;
   private bobAmount = 0;
-  private stepDist = 0;
   private swayX = 0;
   private swayY = 0;
   tuck = 0;
@@ -248,7 +247,7 @@ export class LocalPlayer {
     this.emote = null;
     this.emoteMenu = false;
     this.cadence.reset();
-    this.sprintBlockUntil = this.stepDist = 0;
+    this.sprintBlockUntil = 0;
     this.triggerReleased = true;
     this.updateView();
   }
@@ -496,7 +495,7 @@ export class LocalPlayer {
     const heavyPressed = input.consume("HeavyAttack");
     if (def.melee && (heavyPressed || (!input.touch && input.ads))) this.tryMelee(now, true);
     else if (firing) this.tryFire(now);
-    if (this.weapon === "knife") this.playBladeCues(now);
+    if (def.melee) this.playBladeCues(now);
     // An empty magazine always reloads by itself (startReload waits out weapon switches).
     if (this.ammo[this.weapon].mag === 0 && !this.reloading && !this.grenadeAt && !this.emote) this.startReload(now);
 
@@ -507,7 +506,7 @@ export class LocalPlayer {
     if (def.melee) {
       // Seconds from the cut; the roll lasts as long whatever the clip's length (a heavy's runs on as looks).
       const fromCut = this.sinceShot(now) - swingSeconds(this.weapon, this.heavy, this.swings) * cutContact(this.weapon, this.swings, this.heavy);
-      const span = swingSeconds(this.weapon, false);
+      const span = cutSeconds(this.weapon);
       // The knife's thrust comes from the right, its sweep goes out left and its backhand back right;
       // the katana's backhand goes up to the left and its other cuts carry across to the right.
       const direction = this.heavy ? 0.4 : (this.weapon === "knife" ? [0.2, 1, -1] : [1, -1, -1, -1])[this.swings] ?? 1;
@@ -520,9 +519,9 @@ export class LocalPlayer {
     const speed = Math.hypot(this.ms.vx, this.ms.vz);
     const moving = this.ms.grounded && speed > 0.5;
     this.bobAmount += ((moving ? Math.min(1, speed / 6) : 0) - this.bobAmount) * Math.min(1, dt * 8);
-    this.bobPhase += dt * (moving ? 5 + speed * 1.2 : 2);
     const bobScale = (1 - this.ads * 0.85) * this.bobAmount * (1 - this.slideT);
-    this.bob.set(Math.cos(this.bobPhase) * 0.012 * bobScale, -Math.abs(Math.sin(this.bobPhase)) * 0.014 * bobScale);
+    // The weight drops onto each foot as it is heard to land, and rides up and over it.
+    this.bob.set(Math.sin(this.stride) * 0.012 * bobScale, -(0.5 + 0.5 * Math.cos(2 * this.stride)) * 0.014 * bobScale);
     // The hip gun has weight: it trails a strafe, hangs back on the way up a jump, floats on the way
     // down and dips on landing. Aimed, the sight overlay already shows this (sightMotion).
     const strafe = this.ms.vx * Math.cos(this.yaw) - this.ms.vz * Math.sin(this.yaw);
@@ -537,10 +536,10 @@ export class LocalPlayer {
     const rush = !this.emote && this.ms.sprinting && moving ? 1 : 0;
     this.rush += (rush - this.rush) * Math.min(1, dt * 5);
     if (moving && !this.ms.sliding) {
-      this.stepDist += speed * dt;
       const stride = this.ms.sprinting ? 2.6 : input.crouch ? 1.4 : 2.1;
-      if (this.stepDist > stride) {
-        this.stepDist = 0;
+      const step = Math.floor(this.steps);
+      this.steps += (speed * dt) / stride;
+      if (Math.floor(this.steps) > step) {
         audio.footstep(onStone(this.ms.x, this.ms.z, this.ms.y), undefined, input.crouch ? 0.07 : this.ms.sprinting ? 0.22 : 0.15,
           input.crouch ? 0 : this.ms.sprinting ? 1 : 0.5);
       }
@@ -585,6 +584,9 @@ export class LocalPlayer {
     this.lean = clampLean(this.lean, this.ms.x, this.ms.y, this.ms.z, this.yaw, this.crouchT,
       (origin, dir, distance) => raycastWorld(this.R, this.world, origin, dir, distance)?.distance ?? null);
   }
+
+  /** Where in the stride the legs are, in half turns (rad), a foot down at every multiple of pi. */
+  get stride() { return this.steps * Math.PI; }
 
   get leanSide() { return this.leanLatch; }
 
@@ -676,7 +678,7 @@ export class LocalPlayer {
     this.sendPose();
     audio.stopWorking();
     if (WEAPONS[w].melee) audio.bladeDraw(w);
-    else audio.switchWeapon();
+    else audio.switchWeapon(w);
   }
 
   startReload(now: number) {
@@ -775,11 +777,11 @@ export class LocalPlayer {
       this.nextBladeAt = now + lightInterval * 0.75;
       this.cadence.record(now, lightInterval, true);
     }
+    if (!heavy) this.swings = nextSwing(this.weapon, this.swings, this.sinceShot(now), this.heavy);
     this.heavy = heavy;
     this.lastShotAt = now;
     this.inspectAt = -Infinity;
     this.inspectQueued = false;
-    if (!heavy) this.swings = (this.swings + 1) % (this.weapon === "knife" ? 3 : 4);
     const eye: V3 = [this.eye.x, this.eye.y, this.eye.z];
     const dir = this.aimFrom(eye, def.melee!.range * 4);
     this.sendPose();
@@ -828,6 +830,8 @@ export class LocalPlayer {
     if (this.grenades <= 0) return;
     this.grenades--;
     const { origin, dir, power, vel } = this.grenadeThrow();
+    // The server throws it with the speed it was last told of: this one, so it goes where the arc did.
+    this.sendPose();
     this.game.send("grenade", { origin, dir, power: drop ? 0 : power } satisfies GrenadeMsg);
     if (drop) return;
     audio.grenadeThrow();
@@ -845,7 +849,7 @@ export class LocalPlayer {
   }
 
   get cooked() { return this.fuseAt > 0; }
-  /** Where the grenade in hand is, set by the game each frame it's shown, so a throw leaves from it. */
+  /** Where the throwing hand lets go of the grenade it holds, set by the game each frame it's shown. */
   handGrenade: V3 | null = null;
   /** When the grenade in hand was drawn (its pin pulled), or 0. */
   get drawnGrenadeAt() { return this.grenadeAt; }
@@ -890,7 +894,7 @@ export class LocalPlayer {
       : (now - this.inspectAt) / (1000 * inspectSeconds(this.weapon, this.trick));
     while (this.cueIndex < cues.length && cues[this.cueIndex][0] <= phase) {
       const [at, cue] = cues[this.cueIndex++];
-      if (phase - at < 0.18) audio.bladeCue(cue);
+      if (phase - at < 0.18) audio.bladeCue(cue, this.weapon);
     }
   }
 

@@ -8,14 +8,17 @@ import { getMap } from "../../shared/map/maps";
 import { lineOfSight, raycastWorld, type Rapier, type World } from "../../shared/physics";
 import { DASH_MAX, INTERP_DELAY_MS, MAX_SHIELD, RESPAWN_MS, type GameMode } from "../../shared/constants";
 import { GRENADE, WEAPONS, type MeleeId, type WeaponId } from "../../shared/weapons";
-import { GRENADE_BODY, grenadeFlight } from "../../shared/grenade";
+import { GRENADE_RADIUS, GRENADE_STEP_HZ, grenadeFlight, nearestSurface, type GrenadeFlight } from "../../shared/grenade";
 import { spreadRadius } from "../../shared/aim";
 import type { MatchState } from "../../shared/schema";
 import type { AmmoEvent, DamagedEvent, ExplosionEvent, GrenadeHitEvent, HitConfirm, KillEvent, LoadoutEvent, Pong, ShotEvent, SpawnEvent, SpotEvent, SwingEvent } from "../../shared/messages";
 import { F_SLIDE } from "../../shared/messages";
 import { loadClientWorld } from "./physics";
-import { LocalPlayer, THROW_RELEASE } from "./local";
-import { ThrownGrenades, createGrenadeParts } from "./thrownGrenades";
+import { LocalPlayer } from "./local";
+import { ThrownGrenades } from "./thrownGrenades";
+import { createHandGrenade } from "./grenadeModel";
+import { GrenadeArc } from "./grenadeArc";
+import { GrenadeArm, THROW_RELEASE } from "../player/grenadeHold";
 import { RemotePlayer } from "./remotes";
 import { Input } from "./input";
 import { Effects } from "./effects";
@@ -29,6 +32,7 @@ import { bearingYaw, liveView, THREAT_MS, addThreat, mapRelation, relativeBearin
 import { buildSquad } from "./squad";
 import { liveSpots, screenSpot } from "./spots";
 import { pickSpot, SPOT_COOLDOWN_MS, type SpotTarget } from "../../shared/spot";
+import { drawInFront } from "../player/inFront";
 import { updateSightMotion } from "./sightMotion";
 
 const _ejectAt = new THREE.Vector3();
@@ -38,7 +42,6 @@ const _frustum = new THREE.Frustum();
 const _viewProjection = new THREE.Matrix4();
 /** Covers a character with arms and gun out, peeking or emoting, around its waist. */
 const _bounds = new THREE.Sphere(new THREE.Vector3(), 1.9);
-const _arcNormal = new THREE.Vector3();
 const _spot = new THREE.Vector3(), _spotDir = new THREE.Vector3();
 const _dashPosition = new THREE.Vector3(), _dashVelocity = new THREE.Vector3();
 /** After a dash, how long the next press is ignored and the server's count of dashes is not yet believed (ms). */
@@ -49,39 +52,8 @@ const MIN_MAP_LOADING_MS = 1000;
 const WAKE_RANGE = 70;
 /** How strongly your own dash ribbon is drawn (others' are 1): at full it hides what you dashed away from. */
 const OWN_RIBBON = 0.5;
-const _armEuler = new THREE.Euler();
-/**
- * The right hand bone's resting turn in view space while holding a grenade (the bone's +Y runs
- * along the fingers, -X out of the palm): fingers up and forward, palm turned in toward the
- * middle of the view and a little up, so the grenade shows cradled in the hand.
- */
-const GRENADE_GRIP = (() => {
-  const x = new THREE.Vector3(0.8, -0.35, 0.3).normalize();
-  const y = new THREE.Vector3(0, 0.7, -0.7);
-  y.addScaledVector(x, -y.dot(x)).normalize();
-  return new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, new THREE.Vector3().crossVectors(x, y)));
-})();
-/** Milliseconds the pin pull takes, from pressing the key to the arm cocked to throw. */
-const PIN_PULL_MS = 700;
-/** The right hand while the pin is pulled: up in front, the ring turned toward the left hand. */
-const PIN_POSE = [0.1, -0.24, -0.44, 0, 0, 0.3];
-/** The pull ring on the grenade (grenade frame), and which way it's yanked (view space). */
-const PIN_IN_GRENADE = new THREE.Vector3(-0.016, 0.052, 0);
-const PIN_PULL_DIR = new THREE.Vector3(-0.85, -0.35, 0.1).normalize();
-/** Between the left thumb and index fingertips, in the left hand bone's frame (+Y along the fingers, +X out of the palm). */
-const LEFT_PINCH = new THREE.Vector3(0.067, 0.08, 0.076);
-/** The left hand pulling the pin: fingers pointing right across the view, palm forward. */
-const LEFT_PULL_GRIP = (() => {
-  const y = new THREE.Vector3(1, 0.1, -0.35).normalize();
-  const x = new THREE.Vector3(0, -0.3, -1).addScaledVector(y, -new THREE.Vector3(0, -0.3, -1).dot(y)).normalize();
-  return new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, new THREE.Vector3().crossVectors(x, y)));
-})();
-const smoothstep = (from: number, to: number, x: number) => THREE.MathUtils.smoothstep(x, from, to);
-const _pinch = new THREE.Vector3();
-const _pinRing = new THREE.Vector3();
 const _toHand = new THREE.Vector3();
-/** The grenade's center in the right hand bone's frame: in the palm, under the curled fingers. */
-const GRENADE_IN_HAND = new THREE.Vector3(-0.042, 0.075, -0.004);
+const _release = new THREE.Vector3();
 
 /** How far off (m) a blast still shakes the camera. */
 const SHAKE_REACH = 28;
@@ -94,34 +66,6 @@ const _whizFrom = new THREE.Vector3();
 const _whizAlong = new THREE.Vector3();
 const _whizTo = new THREE.Vector3();
 const _whizAt = new THREE.Vector3();
-/**
- * First-person right-hand keyframes through a throw: [progress, x, y, z (view space, meters),
- * pitch, roll, yaw (radians, from how the hand holds the gun)]. Cocked at the shoulder, whipped
- * forward to the release, then followed through down and across.
- */
-const OVERHAND = [
-  [0, 0.2, -0.22, -0.4, 0.3, 0.15, -0.1],
-  [THROW_RELEASE, 0.08, -0.08, -0.6, -0.5, 0.05, 0.05],
-  [1, -0.06, -0.62, -0.42, -1.4, 0.6, 0.35],
-];
-/** Held low at the hip, swung up and forward, then dropped away. */
-const UNDERHAND = [
-  [0, 0.15, -0.32, -0.4, -0.25, 0.15, -0.1],
-  [THROW_RELEASE, 0.06, -0.14, -0.52, -0.85, 0.05, 0.05],
-  [1, 0.04, -0.6, -0.4, -0.3, 0.35, 0.2],
-];
-
-/** The pose at `progress` through a throw: a whip that speeds up to the release, then eases out. */
-function throwPose(keys: number[][], progress: number) {
-  const k = progress < keys[1][0] ? 0 : 1;
-  const u = Math.min(1, (progress - keys[k][0]) / (keys[k + 1][0] - keys[k][0]));
-  const eased = k === 0 ? u * u : 1 - (1 - u) * (1 - u);
-  return keys[k].slice(1).map((v, i) => v + (keys[k + 1][i + 1] - v) * eased);
-}
-const _unitZ = new THREE.Vector3(0, 0, 1);
-/** Dots drawn along a grenade's aiming arc, one every ARC_DOT meters past the hand. */
-const ARC_DOTS = 150;
-const ARC_DOT = 0.45;
 
 /** Outfit tints (TEAM_COLORS): allies and you are blue, opponents red, whatever your team. */
 const ALLY_TINT = 1;
@@ -171,18 +115,13 @@ export class Game {
   private killer = "";
   private deathCamera = new DeathCamera();
   private thrown: ThrownGrenades;
-  /** The aiming arc shown while a grenade is held: dots to the landing spot and its blast radius. */
-  private arc = createGrenadeArc();
+  /** The aiming line shown while a grenade is held, and the flight it last showed. */
+  private arc = new GrenadeArc();
+  private aimed: { origin: V3; vel: V3; path: GrenadeFlight } | null = null;
   private handGrenade = createHandGrenade();
-  /** 0 for an overhand throw, 1 for an underhand lob, eased between. */
-  private lobPose = 0;
-  private armPose = {
-    offset: new THREE.Vector3(), turn: new THREE.Quaternion(),
-    left: { weight: 0, offset: new THREE.Vector3(), turn: LEFT_PULL_GRIP.clone() },
-  };
-  /** When the pin of the grenade in hand was pulled, and how far out it has come (0..1). */
+  private grenadeArm = new GrenadeArm();
+  /** When the pin of the grenade in hand was pulled. */
   private pinAt = -Infinity;
-  private pinPulled = 0;
   /** Camera shake from nearby explosions, 0..1. */
   private shake = 0;
   private markSeq = 0;
@@ -198,6 +137,8 @@ export class Game {
     useLoadout.getState().hydrate();
     this.thrown = new ThrownGrenades(scene);
     this.scene.add(this.effects.group, this.arc.group, this.handGrenade.group);
+    // In first person it is drawn ahead of the world with the hand round it.
+    drawInFront(this.handGrenade.group, () => !!this.fpp?.object.visible);
     this.bindRoom();
   }
 
@@ -223,6 +164,15 @@ export class Game {
     if (this.pendingSpawn) this.spawn(this.pendingSpawn);
     this.syncState(this.room.state);
     hud().set({ ready: true, loading: 1, touch: this.input.touch });
+  }
+
+  /** Puts everything you can take up in your hands once, so its models are in the scene before the match shows. */
+  takeUpEverything() {
+    if (!this.local) return;
+    for (const rig of [this.fpp, this.tpp]) {
+      for (const id of Object.keys(WEAPONS) as WeaponId[]) rig?.setWeapon(id);
+      rig?.setWeapon(this.local.weapon);
+    }
   }
 
   send(type: string, message: unknown) {
@@ -555,62 +505,34 @@ export class Game {
     if (stale) hud().set({ spots: spots.filter((spot) => liveSpots.has(spot.id)) });
   }
 
-  /**
-   * PUBG-style aiming arc for a held grenade: bright dots through the air to where it lands,
-   * fainter ones where it bounces and rolls, and the blast radius where the fuse runs out
-   * (in the air, for a grenade cooked long enough). Returns whether it would burst in the air.
-   */
-  private updateGrenadeArc(local: LocalPlayer, now: number) {
-    const { group, flight: flightDots, roll, marker, blast, burst } = this.arc;
-    const aim = local.grenadeAim(now);
-    group.visible = !!this.world && local.alive && !!aim;
-    if (!group.visible || !this.world || !aim) return false;
-    const world = this.world;
+  /** Finds where a throw would leave from: where the arm lets go of the grenade, unless that is past a wall. */
+  private aimGrenade(local: LocalPlayer) {
+    local.handGrenade = null;
+    if (!this.world || !local.alive || local.grenadeHold <= 0.05 && local.throwAnim <= 0) return;
+    this.grenadeArm.release(_release).applyQuaternion(local.viewQuat).add(local.viewEye);
+    _toHand.subVectors(_release, local.eye);
+    const reach = _toHand.length();
+    const wall = raycastWorld(this.R, this.world, local.eye.toArray() as V3, _toHand.divideScalar(reach).toArray() as V3, reach + GRENADE_RADIUS);
+    if (!wall) local.handGrenade = _release.toArray() as V3;
+  }
+
+  /** Shows where the grenade in hand would go. Returns whether it would burst in the air. */
+  private updateGrenadeArc(local: LocalPlayer, now: number, viewportHeight: number) {
+    const aim = local.alive ? local.grenadeAim(now) : null;
+    if (!aim || !this.world) { this.arc.hide(); this.aimed = null; return false; }
     const { origin, vel } = local.grenadeThrow();
-    const path = grenadeFlight(origin, vel, (aim.fuse ?? GRENADE.fuseMs) / 1000, (from, d, distance) => raycastWorld(this.R, world, from, d, distance));
-    const landed = path.impact >= 0 ? path.impact : path.points.length - 1;
-    // Evenly spaced dots, from just past the grenade in hand.
-    const place = (dots: THREE.Points, from: number, to: number, start: number, spacing: number) => {
-      const positions = dots.geometry.getAttribute("position") as THREE.BufferAttribute;
-      let count = 0, travelled = 0, next = start;
-      for (let i = from + 1; i <= to && count < ARC_DOTS; i++) {
-        const a = path.points[i - 1], b = path.points[i];
-        const length = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
-        while (next <= travelled + length && count < ARC_DOTS) {
-          const t = (next - travelled) / length;
-          positions.setXYZ(count++, a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t);
-          next += spacing;
-        }
-        travelled += length;
-      }
-      dots.geometry.setDrawRange(0, count);
-      positions.needsUpdate = true;
-    };
-    place(flightDots, 0, landed, 0.12, ARC_DOT);
-    place(roll, landed, path.points.length - 1, ARC_DOT * 0.7, ARC_DOT * 0.7);
-    // The landing marker lies on whatever the grenade hits first.
-    marker.visible = path.impact >= 0 && !!path.impactNormal;
-    if (marker.visible) {
-      _arcNormal.set(...path.impactNormal!);
-      marker.position.set(...path.points[path.impact]).addScaledVector(_arcNormal, 0.04);
-      marker.quaternion.setFromUnitVectors(_unitZ, _arcNormal);
+    // Only the throw decides the flight; a burning fuse just cuts it shorter.
+    if (!this.aimed || this.aimed.origin.some((v, i) => Math.abs(v - origin[i]) > 1e-4) || this.aimed.vel.some((v, i) => Math.abs(v - vel[i]) > 1e-3)) {
+      this.aimed = { origin, vel, path: grenadeFlight(origin, vel, GRENADE.fuseMs / 1000, nearestSurface(this.world)) };
     }
-    // The blast radius stays level, since that's how it reads, wherever it goes off.
-    const airburst = !path.normal;
-    for (const ring of [blast, burst]) {
-      ring.position.set(path.end[0], path.end[1] + (airburst ? 0 : 0.05), path.end[2]);
-      ring.quaternion.setFromUnitVectors(_unitZ, _arcNormal.set(0, 1, 0));
-    }
-    (blast.material as THREE.MeshBasicMaterial).opacity = airburst ? 0.55 : 0.3;
-    return airburst;
+    return this.arc.show(this.aimed.path, Math.round((aim.fuse ?? GRENADE.fuseMs) / 1000 * GRENADE_STEP_HZ), this.camera, viewportHeight);
   }
 
   /** Your grenade just left the hand: it's in the world from this frame, before the server answers. */
   grenadeThrown(origin: V3, vel: V3, fuseSeconds: number) {
-    const world = this.world;
-    if (!world) return;
-    const { points } = grenadeFlight(origin, vel, fuseSeconds, (from, d, distance) => raycastWorld(this.R, world, from, d, distance));
-    this.thrown.predict(points, performance.now(), this.room.sessionId);
+    if (!this.world) return;
+    const { points } = grenadeFlight(origin, vel, fuseSeconds, nearestSurface(this.world));
+    this.thrown.predict(points, performance.now(), this.room.sessionId, this.handGrenade);
   }
 
   /** Which way (degrees clockwise from the view) the closest grenade that can hurt you lies, or null. */
@@ -625,76 +547,28 @@ export class Game {
     return at && Math.round(relativeBearing(local.yaw, bearingYaw(at[0] - eye[0], at[2] - eye[2])) * 180 / Math.PI);
   }
 
-  /**
-   * Where the first-person right hand holds a grenade, for the arm's IK: it leaves the gun and
-   * raises the grenade to the shoulder, cocked to throw (held low for an underhand lob), then
-   * swings forward, lets go, follows through and goes back to the gun.
-   */
-  private grenadeArm(local: LocalPlayer, dt: number, now: number): RigState["grenade"] {
-    const hold = local.grenadeHold, throwing = local.throwAnim;
-    this.lobPose += ((local.lob ? 1 : 0) - this.lobPose) * Math.min(1, dt * 10);
+  /** The hands round the grenade that is out or being thrown, for the arms' IK. */
+  private holdGrenade(local: LocalPlayer, dt: number, now: number): RigState["grenade"] {
     if (local.drawnGrenadeAt) this.pinAt = local.drawnGrenadeAt;
-    const weight = throwing > 0 ? Math.min(1, throwing / 0.3) : hold;
-    if (weight <= 1e-3 || !local.alive || local.emote) return undefined;
-    const progress = throwing > 0 ? 1 - throwing : 0;
-    const over = throwPose(OVERHAND, progress), under = throwPose(UNDERHAND, progress);
-    const pose = over.map((v, i) => v + (under[i] - v) * this.lobPose);
-    // Pulling the pin: the grenade is held up in front, turned so its ring faces the left hand,
-    // which reaches over, pinches the ring, yanks it out and drops it, then goes back to the gun.
-    // Only then is the arm cocked to throw (or straight away, if it's thrown first).
-    const pull = Math.min(1, (now - this.pinAt) / PIN_PULL_MS);
-    const cock = throwing > 0 ? 1 : smoothstep(0.55, 1, pull);
-    for (let i = 0; i < pose.length; i++) pose[i] = PIN_POSE[i] + (pose[i] - PIN_POSE[i]) * cock;
-    const { offset, turn, left } = this.armPose;
-    offset.set(pose[0] + local.sway.x, pose[1] + local.bob.y * 0.5 + local.sway.y, pose[2]);
-    turn.setFromEuler(_armEuler.set(pose[3], pose[5], pose[4], "YXZ")).multiply(GRENADE_GRIP);
-    const reach = smoothstep(0, 0.3, pull) * (1 - smoothstep(0.6, 0.95, pull));
-    this.pinPulled = smoothstep(0.35, 0.6, pull);
-    left.weight = reach * weight;
-    if (left.weight > 1e-3) {
-      // The ring on the grenade, in view space; the left hand's pinch goes there, then away.
-      left.offset.copy(GRENADE_IN_HAND).add(PIN_IN_GRENADE).applyQuaternion(turn).add(offset)
-        .addScaledVector(PIN_PULL_DIR, this.pinPulled * 0.14)
-        .sub(_pinch.copy(LEFT_PINCH).applyQuaternion(left.turn));
-    }
-    return { weight, offset, turn, left };
+    if (!local.alive || local.emote) return undefined;
+    return this.grenadeArm.update(dt, {
+      hold: local.grenadeHold, throwing: local.throwAnim, sincePull: (now - this.pinAt) / 1000, lob: local.lob, sway: local.sway, rise: local.bob.y,
+    });
   }
 
   /** The grenade itself, in the right hand of whichever body is shown, until it's thrown. */
-  private placeHandGrenade(local: LocalPlayer, now: number) {
+  private placeHandGrenade(local: LocalPlayer) {
     const { group, pin, lever } = this.handGrenade;
     const throwing = local.throwAnim;
     const rig = local.thirdPerson && !local.throughSight ? this.tpp : this.fpp;
     const palm = rig?.object.visible ? rig.inst?.bones.get("hand_r") : undefined;
     group.visible = !!palm && local.alive && !local.emote && (throwing > 0 ? 1 - throwing < THROW_RELEASE : local.grenadeHold > 0.05);
-    local.handGrenade = null;
     if (!group.visible || !palm) return;
     palm.updateMatrixWorld(true);
-    group.position.copy(GRENADE_IN_HAND).applyMatrix4(palm.matrixWorld);
-    palm.getWorldQuaternion(group.quaternion);
-    // Throws (and the aiming arc) leave from the grenade in hand, unless it's poking into a wall.
-    if (this.world) {
-      _toHand.subVectors(group.position, local.eye);
-      const reach = _toHand.length();
-      const wall = raycastWorld(this.R, this.world, local.eye.toArray() as V3, _toHand.divideScalar(reach).toArray() as V3, reach + GRENADE_BODY.radius);
-      if (!wall) local.handGrenade = group.position.toArray() as V3;
-    }
-    // The lever flies off on the throw. The pin stays in until the left hand pulls it; it rides
-    // along in that hand's pinch and is dropped out of view.
+    // The pin stays in until the left hand pulls it out and drops it; only the close view shows that.
+    this.grenadeArm.place(group, pin, palm, rig === this.fpp ? rig?.inst?.bones.get("hand_l") : undefined);
+    // The lever flies off on the throw.
     lever.visible = throwing === 0;
-    const pull = (now - this.pinAt) / PIN_PULL_MS;
-    const hand = rig && rig === this.fpp ? rig.inst?.bones : undefined;
-    pin.visible = !!hand && pull < 0.62;
-    if (!pin.visible || !hand) return;
-    pin.position.copy(PIN_IN_GRENADE);
-    if (this.pinPulled > 0.02) {
-      group.updateMatrixWorld(true);
-      const index = hand.get("index_04_leaf_l"), thumb = hand.get("thumb_04_leaf_l");
-      if (index && thumb) {
-        _pinch.setFromMatrixPosition(index.matrixWorld).add(_pinRing.setFromMatrixPosition(thumb.matrixWorld)).multiplyScalar(0.5);
-        pin.position.lerpVectors(PIN_IN_GRENADE, group.worldToLocal(_pinch), Math.min(1, this.pinPulled * 3));
-      }
-    }
   }
 
   private onKill(ev: KillEvent) {
@@ -782,7 +656,8 @@ export class Game {
       this.camera.rotateY((Math.random() - 0.5) * k);
       this.shake = Math.max(0, this.shake - dt * 2.2);
     }
-    const airburst = this.updateGrenadeArc(local, now);
+    this.aimGrenade(local);
+    const airburst = this.updateGrenadeArc(local, now, viewportHeight);
     liveView.x = local.motion.position.x; liveView.z = local.motion.position.z; liveView.yaw = local.yaw; liveView.alive = local.alive;
     const fov = local.alive ? local.currentFov() : 62;
     if (this.camera.fov !== fov) { this.camera.fov = fov; this.camera.updateProjectionMatrix(); }
@@ -808,14 +683,14 @@ export class Game {
     });
     const s: RigState = {
       x: local.motion.position.x, y: local.motion.position.y, z: local.motion.position.z, yaw: local.yaw, pitch: local.pitch,
-      eye: local.viewEye, view: local.viewQuat, speed: Math.hypot(local.ms.vx, local.ms.vz),
+      eye: local.viewEye, view: local.viewQuat, fov, speed: Math.hypot(local.ms.vx, local.ms.vz),
       moveYaw: Math.atan2(-local.ms.vx, -local.ms.vz), crouch: local.crouchT > 0.5, slide: local.slideT,
       grounded: local.ms.grounded, alive: local.alive, sprint: local.ms.sprinting ? 1 : 0,
       ads: local.ads, quickScope: local.quickScope, optic: local.optic, reload: local.reloadProgress,
-      bob: local.bob, sway: local.sway, tuck: local.tuck, throwing: Math.max(local.throwAnim, local.grenadeHold), lean: local.lean,
+      bob: local.bob, sway: local.sway, stride: local.stride, tuck: local.tuck, throwing: Math.max(local.throwAnim, local.grenadeHold), lean: local.lean,
       sinceShot: local.sinceShot(now), sinceDraw: local.sinceDraw(now), emote: local.emote,
       swing: local.swings, trick: local.trick, heavy: local.heavy, bladeTrail, sinceInspect: local.sinceInspect(now),
-      grenade: this.grenadeArm(local, dt, now),
+      grenade: this.holdGrenade(local, dt, now),
     };
     if (local.emote) s.yaw = local.emoteYaw;
     this.fpp?.setWeapon(local.weapon); this.tpp?.setWeapon(local.weapon);
@@ -831,7 +706,7 @@ export class Game {
       shown.gunToWorld(ejection.port, _ejectAt, _ejectTurn);
       this.effects.casing(_ejectAt, _ejectTurn, _ejectCarry.set(local.ms.vx, local.ms.vy, local.ms.vz), ejection, local.motion.position.y);
     }
-    this.placeHandGrenade(local, now);
+    this.placeHandGrenade(local);
     this.thrown.update(dt, now, this.room.state.grenades, this.room.sessionId);
     this.effects.setQuality(useSettings.getState().quality);
     this.effects.setViewportHeight(viewportHeight * pixelRatio);
@@ -895,62 +770,11 @@ export class Game {
     this.fpp?.dispose(); this.tpp?.dispose();
     for (const remote of this.remotes.values()) remote.dispose();
     this.thrown.dispose();
-    this.arc.group.removeFromParent();
+    this.arc.dispose();
     this.handGrenade.group.removeFromParent();
-    for (const group of [this.arc.group, this.handGrenade.group]) group.traverse((o) => {
+    this.handGrenade.group.traverse((o) => {
       if (o instanceof THREE.Mesh || o instanceof THREE.Points) { o.geometry.dispose(); (o.material as THREE.Material).dispose(); }
     });
-    this.arc.dot.dispose();
     this.effects.dispose(); audio.dispose();
   }
-}
-
-function createGrenadeArc() {
-  const group = new THREE.Group();
-  // Round dots of a fixed size on screen, so the far end of a long throw stays as readable as
-  // the near end; drawn over the world, so the arc stays readable where it passes behind cover.
-  const size = 32, pixels = new Uint8Array(size * size * 4);
-  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
-    const d = Math.hypot(x + 0.5 - size / 2, y + 0.5 - size / 2) / (size / 2);
-    const i = (y * size + x) * 4;
-    pixels[i] = pixels[i + 1] = pixels[i + 2] = 255;
-    pixels[i + 3] = Math.round(255 * Math.min(1, Math.max(0, (1 - d) * 4)));
-  }
-  const dot = new THREE.DataTexture(pixels, size, size);
-  dot.needsUpdate = true;
-  const dots = (pixelSize: number, opacity: number) => {
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(ARC_DOTS * 3), 3).setUsage(THREE.DynamicDrawUsage));
-    return new THREE.Points(geometry, new THREE.PointsMaterial({
-      color: "#ffe28a", map: dot, size: pixelSize, sizeAttenuation: false, transparent: true, opacity, depthTest: false, depthWrite: false,
-    }));
-  };
-  const ring = (inner: number, outer: number, color: string, opacity: number) => new THREE.Mesh(
-    new THREE.RingGeometry(inner, outer, 48),
-    new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthWrite: false, side: THREE.DoubleSide }),
-  );
-  const flight = dots(7, 0.95), roll = dots(4, 0.55);
-  const marker = ring(0.28, 0.4, "#ffe28a", 0.95);
-  const blast = ring(GRENADE.radius - 0.12, GRENADE.radius, "#ff6a4a", 0.3);
-  const burst = ring(0, 0.3, "#ff6a4a", 0.85);
-  for (const mesh of [flight, roll, marker, blast, burst]) { mesh.frustumCulled = false; mesh.renderOrder = 10; }
-  group.add(flight, roll, marker, blast, burst);
-  group.visible = false;
-  return { group, flight, roll, marker, blast, burst, dot };
-}
-
-/** A frag grenade for the hand: olive body, steel fuse, lever and pull ring. */
-function createHandGrenade() {
-  const group = new THREE.Group();
-  const { body, cap, steel } = createGrenadeParts();
-  const lever = new THREE.Mesh(new THREE.BoxGeometry(0.008, 0.07, 0.014), steel);
-  lever.position.set(0.026, 0.022, 0);
-  lever.rotation.z = -0.25;
-  const pin = new THREE.Mesh(new THREE.TorusGeometry(0.013, 0.0025, 6, 16), steel);
-  pin.position.set(-0.016, 0.052, 0);
-  pin.rotation.y = Math.PI / 2;
-  group.add(body, cap, lever, pin);
-  group.traverse((o) => { if (o instanceof THREE.Mesh) { o.renderOrder = 9; o.frustumCulled = false; } });
-  group.visible = false;
-  return { group, pin, lever };
 }

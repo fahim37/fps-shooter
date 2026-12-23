@@ -56,9 +56,7 @@ export const GROUP_WORLD = 0x0001_ffff;
 export const GROUP_CLIP = 0x0008_0002;
 /** Characters collide with the map only (players pass through each other). */
 export const GROUP_CHARACTER = 0x0002_0001;
-/** Grenades bounce off the map only. */
-export const GROUP_GRENADE = 0x0004_0001;
-/** Scene queries that should only see map geometry. */
+/** Scene queries that should only see map geometry: bullets, lines of sight, grenades. */
 export const QUERY_WORLD = 0xffff_0001;
 /** Character movement: map geometry plus player clips. */
 export const QUERY_MOVE = 0xffff_0009;

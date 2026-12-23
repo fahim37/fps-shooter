@@ -98,26 +98,27 @@ async function main() {
     await until(() => kills.some((k) => k.weapon === "knife" && k.victim === room!.sessionId));
     assert.ok(swings.some((s) => s.weapon === "knife" && s.hit === room!.sessionId && s.backstab), "the peer heard a backstab");
 
-    // Choosing the katana in the loadout puts it straight in hand, and it is remembered.
+    // Choosing the katana in the loadout puts it straight in hand, for this match only.
     await page.keyboard.press("KeyB");
     await page.getByRole("button", { name: "Choose Katana" }).click();
     await until(() => me()[1].melee === "katana" && me()[1].weapon === "katana");
-    assert.equal(await page.evaluate(() => localStorage.getItem("hollowmere.melee.v1")), "katana");
+    assert.equal(await page.evaluate(() => localStorage.getItem("hollowmere.melee.v1")), null);
     await page.getByRole("button", { name: "Close loadout" }).click();
     await sleep(800);
     assert.equal(await game(page, (g) => g.local!.weapon), "katana");
     await page.screenshot({ path: ".next/melee-katana.png" });
 
     await page.keyboard.press("KeyT");
-    await sleep(1050);
+    // Drawn by now, and held out level across the view.
+    await sleep(1950);
     const presented = await game(page, (g) => {
       const rig = g["fpp"]!;
       const tip = rig.muzzle.clone().project(g.camera);
-      const pommel = rig.gunToWorld([0, 0, 0.234], rig.muzzle.clone()).project(g.camera);
+      const guard = rig.gunToWorld([0, 0, -0.065], rig.muzzle.clone()).project(g.camera);
       return {
         active: rig.object.visible && g.local!.sinceInspect(performance.now()) >= 0,
-        inFrame: [tip, pommel].every((p) => Math.abs(p.x) < 1 && Math.abs(p.y) < 1 && Math.abs(p.z) < 1),
-        width: Math.abs(tip.x - pommel.x) / 2,
+        inFrame: [tip, guard].every((p) => Math.abs(p.x) < 1 && Math.abs(p.y) < 1 && Math.abs(p.z) < 1),
+        width: Math.abs(tip.x - guard.x) / 2,
       };
     });
     assert.ok(presented.active && presented.inFrame && presented.width > 0.34,
@@ -140,7 +141,7 @@ async function main() {
 
     if (errors.length) console.error("Browser errors:", errors);
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ passed: true, checks: ["slot 3 equips the knife", "T inspects the knife and queues a second inspect", "backstab kill credited to the knife", "katana chosen and remembered", "T inspects the katana in first person", "right-click heavy replicated", "wheel cycles to the primary"] }));
+    console.log(JSON.stringify({ passed: true, checks: ["slot 3 equips the knife", "T inspects the knife and queues a second inspect", "backstab kill credited to the knife", "katana chosen for the match", "T inspects the katana in first person", "right-click heavy replicated", "wheel cycles to the primary"] }));
   } catch (error) {
     console.error("Browser errors:", errors);
     await page.screenshot({ path: ".next/melee-test-failure.png" }).catch(() => {});

@@ -3,7 +3,6 @@ import { loadGLTF } from "./loaders";
 import type { WeaponId } from "../../shared/weapons";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import meta from "../../shared/generated/weapons-meta.json";
-import { finishBlade, swordFittings } from "./meleeSkins";
 
 export interface WeaponMeta {
   length: number;
@@ -64,19 +63,13 @@ const PARTS: Partial<Record<WeaponId, Partial<Record<PartId, PartSpec & { extrac
     cylinder: { pivot: [0, 0.0764, -0.0909], axis: [0, 0, 1], extract: { min: [-0.05, 0.025, -0.15], max: [0.05, 0.125, -0.0375], material: /Cyl_/ } },
     hammer: { pivot: [0, 0.0551, -0.0425], axis: [1, 0, 0], extract: { min: [-0.025, 0.0375, -0.075], max: [0.025, 0.125, 0.0125], material: /Hammer_/ } },
   },
-  // The balisong's two handles, each about its own pin (solved from the model by scripts/assets/melee.ts).
-  knife: (() => {
-    const h = WEAPON_META.knife?.hinges;
-    if (!h) return {};
-    const everywhere: Extract = { min: [-1, -1, -1], max: [1, 1, 1] };
-    return {
-      safe: { ...h.safe, extract: { ...everywhere, material: /Safe_/ } },
-      bite: { ...h.bite, extract: { ...everywhere, material: /Bite_/ } },
-    };
-  })(),
 };
 
-export const WEAPON_PARTS = PARTS as Partial<Record<WeaponId, Partial<Record<PartId, PartSpec>>>>;
+export const WEAPON_PARTS: Partial<Record<WeaponId, Partial<Record<PartId, PartSpec>>>> = {
+  ...PARTS,
+  // The butterfly knife's two handles turn about their shared pin. They are pieces of their own in the model.
+  knife: WEAPON_META.knife.hinges,
+};
 
 /**
  * Where spent cases leave each gun (weapon space, just outside the receiver's right wall) and what
@@ -108,19 +101,11 @@ export type WeaponTemplates = Map<string, THREE.Object3D>;
 let templates: Promise<WeaponTemplates> | null = null;
 
 export function loadWeapons() {
-  return (templates ??= loadGLTF("/models/weapons.glb").then((gltf) => {
+  return (templates ??= Promise.all([loadGLTF("/models/weapons.glb"), loadGLTF("/models/blades.glb")]).then(([guns, blades]) => {
     const map: WeaponTemplates = new Map();
-    for (const child of [...gltf.scene.children]) {
-      child.traverse((o) => {
-        const m = o as THREE.Mesh;
-        if (m.isMesh) {
-          m.castShadow = true;
-          m.receiveShadow = true;
-        }
-      });
+    for (const child of [...guns.scene.children]) {
+      castShadows(child);
       const id = child.name.replace(NEAR, "") as WeaponId;
-      const near = child.name.endsWith(NEAR);
-      if (id === "knife" || id === "katana") finishBlade(child, id === "katana", near);
       const names = new Set(Object.keys(PARTS[id] ?? {}));
       for (const [part, spec] of Object.entries(PARTS[id] ?? {})) {
         const node = extractPart(child, spec.extract, spec.pivot);
@@ -135,13 +120,28 @@ export function loadWeapons() {
         child.add(scope);
         names.add("scope");
       }
-      // The detailed knife retains its blade materials for the moving specular highlight.
-      if (id !== "knife" || !near) mergeFlatMeshes(child, names);
-      if (id === "katana") swordFittings(child, WEAPON_META.katana.guard!, near);
+      mergeFlatMeshes(child, names);
+      map.set(child.name, child);
+    }
+    // The blades come with their textures and their moving parts already apart: "knife_near_safe" is the knife's "safe".
+    for (const child of [...blades.scene.children]) {
+      castShadows(child);
+      child.traverse((o) => {
+        // Held nearly end on to the eye, a handle or a blade would smear without it.
+        const m = (o as THREE.Mesh).material as THREE.MeshStandardMaterial | undefined;
+        for (const map of [m?.map, m?.normalMap, m?.roughnessMap]) if (map) map.anisotropy = 4;
+      });
+      for (const part of child.children) part.name = part.name.slice(child.name.length + 1);
       map.set(child.name, child);
     }
     return map;
   }));
+}
+
+function castShadows(root: THREE.Object3D) {
+  root.traverse((o) => {
+    if ((o as THREE.Mesh).isMesh) o.castShadow = o.receiveShadow = true;
+  });
 }
 
 export function cloneWeapon(templates: WeaponTemplates, id: WeaponId, near: boolean): THREE.Object3D {

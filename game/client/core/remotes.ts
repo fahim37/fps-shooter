@@ -219,10 +219,12 @@ export class RemotePlayer {
     // Footsteps for nearby players.
     if (this.alive && speed > 0.6 && (this.flags & F_GROUNDED) && !(this.flags & F_SLIDE)) {
       this.stepDist += speed * dt;
-      if (this.stepDist > (speed > 6 ? 2.6 : 2.1)) {
+      // On screen, a step is heard as the foot is seen to land; out of sight, every so far covered.
+      const foot = this.posed ? this.rig.step ?? 0 : 0;
+      if (foot || this.stepDist > (speed > 6 ? 2.6 : 2.1) * (this.posed ? 1.5 : 1)) {
         this.stepDist = 0;
         this.stepped = true;
-        this.footLeft = !this.footLeft;
+        this.footLeft = foot ? foot > 0 : !this.footLeft;
         if (this.pos.distanceTo(listener) < 30 && !(this.flags & F_CROUCH)) {
           audio.footstep(Math.abs(this.pos.z) < 3 || Math.abs(this.pos.x) < 3 || this.pos.y > 0.05, this.pos, 0.3, speed > 6 ? 1 : 0.5);
         }

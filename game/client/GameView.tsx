@@ -56,7 +56,17 @@ function Runtime({ room, map, onGame }: { room: GameRoom; map: MapId; onGame: (g
     return () => { live = false; ref.current = null; onGame(null); game.dispose(); };
     // The game reads its map from room state; a different map needs a new physics world.
   }, [room, map, scene, camera, gl, onGame]);
-  useFrame((state, dt) => ref.current?.update(dt, state.size.height, state.gl.getPixelRatio()), -1);
+  const prepared = useRef<Game | null>(null);
+  useFrame((state, dt) => {
+    const game = ref.current;
+    game?.update(dt, state.size.height, state.gl.getPixelRatio());
+    if (!game || prepared.current === game || !hud().ready) return;
+    // Everything the match can show is put in the scene now, most of it hidden. The graphics card gets
+    // ready for all of it here, behind the loading screen, not in the middle of the first shot.
+    prepared.current = game;
+    game.takeUpEverything();
+    state.gl.compile(state.scene, state.camera);
+  }, -1);
   return null;
 }
 
@@ -148,7 +158,7 @@ function MatchHud({ game, map, onLeave, setScreenMessage }: { setScreenMessage: 
       </>}
       {h.announce && now - h.announce.at < 3000 && <div className="announcement"><h2>{h.announce.text}</h2><p>{h.announce.sub}</p></div>}
       {h.alive && !h.touch && <div className="hud-bottom">
-        <div className="hud-hints">WASD MOVE · Q / E PEEK · R RELOAD · HOLD X GRENADE · 3 BLADE<br />V CAMERA · N / M VOICE · TAB SCORES · H HELP · ESC PAUSE</div>
+        <div className="hud-hints">WASD MOVE · Q / E PEEK · R RELOAD · HOLD C GRENADE · 3 BLADE<br />V CAMERA · N / M VOICE · TAB SCORES · H HELP · ESC PAUSE</div>
         <div className="ammo">
           <small>{WEAPONS[h.weapon].name} · {h.thirdPerson ? "TPP" : "FPP"}</small>
           {WEAPONS[h.weapon].melee

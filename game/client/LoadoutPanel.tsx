@@ -86,7 +86,6 @@ export const LoadoutPicker = memo(function LoadoutPicker({ game }: { game: Game 
         <GunIcon weapon={weapon} /><strong>{WEAPONS[weapon].name}</strong><small>{ROLES[weapon]}</small>
       </button>)}
     </div>
-    <p className={styles.note}>Balisong model by Jawa (HELLBRAD), CC BY 4.0, recoloured · Katana model by Snabisch, CC0.</p>
     <div className={styles.sectionLabel}>OPTIC FOR {WEAPONS[inspecting].name.toUpperCase()}<button type="button" aria-pressed={inspecting === "pistol"} onClick={() => setInspecting(inspecting === "pistol" ? h.primary : "pistol")}>{inspecting === "pistol" ? "Primary optics" : "Sidearm optics"}</button></div>
     <div className={styles.optics}>
       {COMPATIBLE_OPTICS[inspecting].map((optic) => <button type="button" key={optic} disabled={disabled} aria-label={`Attach ${OPTICS[optic].name} to ${WEAPONS[inspecting].name}`} aria-pressed={optics[inspecting] === optic} onClick={() => equipOptic(inspecting, optic)}>

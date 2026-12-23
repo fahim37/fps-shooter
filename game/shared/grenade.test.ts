@@ -1,15 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { GRENADE } from "./weapons";
 import { SPRINT_SPEED } from "./constants";
-import { blastDistance, grenadeFlight, grenadeVelocity, impactSpeed } from "./grenade";
+import { GRENADE_RADIUS, GRENADE_STEP_HZ, blastDistance, grenadeFlight, grenadeVelocity, isStill, stepGrenade, throwBall } from "./grenade";
 
 type V3 = [number, number, number];
 /** Flat ground at y = 0. */
-const ground = (from: V3, dir: V3, distance: number) => {
-  if (dir[1] >= 0) return null;
-  const t = -from[1] / dir[1];
-  return t <= distance ? { distance: t, normal: [0, 1, 0] as V3 } : null;
+const ground = (p: V3) => ({ distance: Math.abs(p[1]), normal: [0, Math.sign(p[1]) || 1, 0] as V3 });
+/** Ground rising toward -X at `angle` (rad). */
+const slope = (angle: number) => (p: V3) => {
+  const normal: V3 = [Math.sin(angle), Math.cos(angle), 0], d = p[0] * normal[0] + p[1] * normal[1];
+  return { distance: Math.abs(d), normal };
 };
+const end = (flight: { points: V3[] }) => flight.points[flight.points.length - 1];
 
 describe("grenade throws", () => {
   it("leaves the hand at full or lob speed", () => {
@@ -33,7 +35,10 @@ describe("grenade throws", () => {
 
   it("carries a little farther sprinting and jumping, and no farther than that", () => {
     const aim: V3 = [0.8, 0.6, 0];
-    const range = (vel: V3, airborne = false) => grenadeFlight([0, 1.5, 0], grenadeVelocity(aim, 1, vel, airborne), 3, ground).points.find((p) => p[1] < 0.1)![0];
+    const range = (vel: V3, airborne = false) => {
+      const flight = grenadeFlight([0, 1.5, 0], grenadeVelocity(aim, 1, vel, airborne), 4, ground);
+      return flight.points[flight.impact][0];
+    };
     const still = range([0, 0, 0]), sprint = range([SPRINT_SPEED, 0, 0]), jump = range([0, 0, 0], true), both = range([SPRINT_SPEED, 0, 0], true);
     expect(sprint / still).toBeGreaterThan(1.1);
     expect(jump / still).toBeGreaterThan(1.05);
@@ -57,9 +62,38 @@ describe("grenade throws", () => {
     expect(blastDistance([GRENADE.radius + 3, 0, 0], [[0, 1, 0]], () => true)).toBeNull();
   });
 
-  it("tells a hit from falling", () => {
-    expect(impactSpeed([5, 0, 0], [5, -20 / 30, 0], 1 / 30)).toBeLessThan(0.5);
-    expect(impactSpeed([5, -9, 0], [3, 2, 0], 1 / 30)).toBeGreaterThan(5);
+  it("says how hard it strikes, and nothing of flying, rolling or lying still", () => {
+    const ball = throwBall([0, 4, 0], [3, 0, 0]);
+    const blows = Array.from({ length: 5 * GRENADE_STEP_HZ }, () => stepGrenade(ball, ground)).filter((speed) => speed > 0);
+    // It drops 3.93 m at 20 m/s2, then bounces lower each time.
+    expect(blows[0]).toBeCloseTo(Math.sqrt(2 * 20 * 3.93), 0);
+    expect(blows.length).toBeLessThan(5);
+    for (let i = 1; i < blows.length; i++) expect(blows[i]).toBeLessThan(blows[i - 1] * 0.4);
+    expect(isStill(ball)).toBe(true);
+    expect(ball.p[1]).toBeCloseTo(GRENADE_RADIUS, 6);
+  });
+
+  it("lies still on a gentle slope and rolls down a steep one", () => {
+    const rest = (angle: number) => {
+      const start: V3 = [Math.sin(angle) * 0.4, Math.cos(angle) * 0.4, 0];
+      return end(grenadeFlight(start, [0, 0, 0], GRENADE.fuseMs / 1000, slope(angle)))[0] - start[0];
+    };
+    expect(Math.abs(rest(0.15))).toBeLessThan(0.3);
+    expect(rest(0.5)).toBeGreaterThan(3);
+  });
+
+  it("goes through nothing, however fast it is thrown at a corner", () => {
+    // A floor, and a wall across the way at x = 6, thin as paper.
+    const room = (p: V3) => {
+      const wall = Math.abs(6 - p[0]), floor = Math.abs(p[1]);
+      return wall < floor ? { distance: wall, normal: [Math.sign(p[0] - 6), 0, 0] as V3 } : { distance: floor, normal: [0, Math.sign(p[1]) || 1, 0] as V3 };
+    };
+    for (const up of [-0.6, -0.2, 0, 0.3]) for (const speed of [8, 28, 60]) {
+      const flight = grenadeFlight([0, 1.5, 0], [speed * Math.cos(up), speed * Math.sin(up), 0], GRENADE.fuseMs / 1000, room);
+      expect(Math.max(...flight.points.map((p) => p[0]))).toBeLessThanOrEqual(6 - GRENADE_RADIUS + 1e-6);
+      expect(Math.min(...flight.points.map((p) => p[1]))).toBeGreaterThanOrEqual(GRENADE_RADIUS - 1e-6);
+      expect(flight.airborne).toBe(false);
+    }
   });
 
   it("flies, lands, then rolls to a stop before the fuse runs out", () => {
@@ -69,18 +103,20 @@ describe("grenade throws", () => {
     const landing = flight.points[flight.impact];
     expect(landing[0]).toBeGreaterThan(15);
     // It rolls on past the landing spot, slowing, and rests on the ground at the end.
-    expect(flight.end[0]).toBeGreaterThan(landing[0]);
-    expect(flight.end[1]).toBeCloseTo(0.07, 1);
-    expect(flight.normal).toEqual([0, 1, 0]);
+    expect(end(flight)[0]).toBeGreaterThan(landing[0] + 1);
+    expect(end(flight)[0]).toBeLessThan(landing[0] + 7);
+    expect(end(flight)[1]).toBeCloseTo(GRENADE_RADIUS, 6);
+    expect(flight.airborne).toBe(false);
+    expect(flight.points.length).toBeLessThan(GRENADE.fuseMs / 1000 * GRENADE_STEP_HZ);
     // A lob lands much shorter.
     const lob = grenadeFlight([0, 1.5, 0], grenadeVelocity([0.8, 0.6, 0], GRENADE.lobPower, [0, 0, 0]), GRENADE.fuseMs / 1000, ground);
-    expect(lob.end[0]).toBeLessThan(flight.end[0] * 0.6);
+    expect(end(lob)[0]).toBeLessThan(end(flight)[0] * 0.6);
   });
 
   it("bursts in the air when the fuse runs out before it lands", () => {
     const flight = grenadeFlight([0, 1.5, 0], grenadeVelocity([0.6, 0.8, 0], 1, [0, 0, 0]), 0.6, ground);
     expect(flight.impact).toBe(-1);
-    expect(flight.normal).toBeNull();
-    expect(flight.end[1]).toBeGreaterThan(3);
+    expect(flight.airborne).toBe(true);
+    expect(end(flight)[1]).toBeGreaterThan(3);
   });
 });

@@ -4,7 +4,9 @@ import { instantiateCharacter, type CharacterInstance, type CharacterTemplate } 
 import { cloneWeapon, SHELL_SEATS, WEAPON_PARTS, type WeaponTemplates } from "../assets/weapons";
 import type { WeaponId } from "../../shared/weapons";
 import { COCK_ANGLE } from "../player/CharacterRig";
-import type { BakedGrip, BakedHand, HandFrame, LeftPose, RightPose } from "../player/grip";
+import { VIEW_ARMS, wearViewArms } from "../player/viewArms";
+import type { BakedGrip, BakedHand, HandFrame, HeldId, LeftPose, RightPose } from "../player/grip";
+import { createHandGrenade, RING_EDGE } from "../core/grenadeModel";
 
 /**
  * Solves how each gun is held, against the real meshes: the hand is pushed onto the gun until the
@@ -36,6 +38,8 @@ interface HandGrip {
   thumbSide: V3;
   /** Where the thumb points before it is pressed onto the gun. */
   thumb: V3;
+  /** What the thumb bends toward, where not the middle of `part`: level with it, it wraps round a grip instead of hanging down behind. */
+  thumbRound?: V3;
   /** How far (rad) the thumb may stray sideways from there to find the gun, where not 0.6 of `THUMB_SWING`: small keeps it at the height it was aimed. */
   thumbAside?: number;
   /** Fixed index curls (knuckle → tip) for a trigger finger instead of wrapping it. */
@@ -74,11 +78,13 @@ const add = (a: V3, b: V3): V3 => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
 function pistolGrip(center: V3, half: V3, pitch: number, triggerAt: V3, thumb?: V3, back = 0.016): HandGrip {
   return {
     part: { center, half, round: 0.009, pitch },
-    palm: add(center, rotX([half[0] + 0.015, 0.001, half[2] + back], pitch)),
-    facing: rotX([-1, 0, 0.15], pitch),
+    palm: add(center, rotX([half[0] + 0.011, 0.001, half[2] + back], pitch)),
+    facing: rotX([-1, 0, -0.2], pitch),
     thumbSide: rotX([0, 1, 0], pitch),
-    // Across behind the grip and forward; from there it is swung and bent round the far corner.
-    thumb: thumb ?? rotX([-0.8, 0, -0.6], pitch),
+    // Across behind the grip and forward; from there it is swung and bent round the far corner,
+    // level, to lie forward along the near side under the receiver.
+    thumb: thumb ?? rotX([-0.8, 0.1, -0.6], pitch),
+    thumbRound: add(center, rotX([0, half[1] * 0.75, 0], pitch)),
     triggerAt,
     press: 0.006,
     // How high the hand sits is set by the trigger guard over the middle finger, not by what fits best.
@@ -113,7 +119,7 @@ function cradle(center: V3, half: V3, frame?: HandFrame, back = 0, thumb: V3 = T
  * player sees it. Reaching right up and over the top pulls it so far from where a thumb sits
  * that the glove stretches into something like a worm.
  */
-const THUMB_ALONG: V3 = [0.05, 0.55, -0.85];
+const THUMB_ALONG: V3 = [0.05, 0.2, -0.95];
 /** Cradling palm normal: up and in. */
 const CRADLE_FACING: V3 = [0.6, 1, 0];
 /**
@@ -139,7 +145,7 @@ function magGrip(center: V3, half: V3, pitch: number): HandGrip {
  * below the hammer. The thumb lies across the top of the left grip panel, where it shows against the
  * wood: any higher and it is lost against the frame and the back of the hand.
  */
-const REVOLVER: HandGrip = { ...pistolGrip([0, -0.025, 0.014], [0.016, 0.04, 0.027], -0.2, [0, 0.017, -0.066], [-0.78, 0.3, -0.55]), thumbAside: 0.12 };
+const REVOLVER: HandGrip = { ...pistolGrip([0, -0.006, 0.012], [0.016, 0.04, 0.027], -0.2, [0, 0.017, -0.066], [-0.62, 0.1, -0.78]), thumbAside: 0.25 };
 
 /**
  * Thumbing the hammer back. A big gloved hand low on a plow handle cannot reach the spur from the
@@ -158,7 +164,7 @@ const REVOLVER_COCK: HandGrip = {
  * Where each hand goes on each gun: the firing grip and support hold, plus the extra holds the
  * reload and cycling animations move through. These only aim the hand; contact is solved.
  */
-const GRIPS: Record<WeaponId, { right: Partial<Record<RightPose, HandGrip>> & { grip: HandGrip }; left: Partial<Record<LeftPose, HandGrip>> & { support: HandGrip } }> = {
+const GRIPS: Record<HeldId, { right: Partial<Record<RightPose, HandGrip>> & { grip: HandGrip }; left: Partial<Record<LeftPose, HandGrip>> & { support: HandGrip } }> = {
   ar: {
     right: {
       grip: pistolGrip([0, -0.0013, 0.0105], [0.0195, 0.058, 0.029], -0.5, [0, 0.033, -0.051]),
@@ -177,7 +183,7 @@ const GRIPS: Record<WeaponId, { right: Partial<Record<RightPose, HandGrip>> & { 
     },
   },
   smg: {
-    right: { grip: pistolGrip([0, 0.0037, 0.003], [0.0135, 0.045, 0.024], -0.36, [0, 0.031, -0.05]) },
+    right: { grip: pistolGrip([0, -0.0055, 0.0055], [0.0135, 0.045, 0.024], -0.36, [0, 0.028, -0.05], [-0.6, 0.12, -0.8]) },
     left: {
       // Far enough forward that the little finger stays on the handguard, not in the gap before the mag well.
       support: cradle([0, 0.085, -0.235], [0.0285, 0.031, 0.06], "gun", -0.015),
@@ -196,10 +202,12 @@ const GRIPS: Record<WeaponId, { right: Partial<Record<RightPose, HandGrip>> & { 
       // The stock's wrist: fingers wrap under it, thumb over the top.
       grip: {
         part: { center: [0, -0.004, 0.005], half: [0.013, 0.019, 0.04], round: 0.01, pitch: 0.16 },
-        palm: [0.028, -0.004, 0.015],
+        palm: [0.028, 0.002, 0.024],
         facing: [-1, 0, 0],
-        thumbSide: [0, 0.45, -0.9],
-        thumb: [-0.5, 0.3, -1],
+        thumbSide: [0, 0.8, -0.6],
+        thumb: [-0.8, 0.25, -0.55],
+        thumbRound: [0, 0.01, -0.01],
+        search: { yaw: 0.15, roll: 0.1, tilt: 0.1, along: 0.015, across: 0.008 },
         triggerAt: [0, -0.032, -0.079],
       },
     },
@@ -223,7 +231,7 @@ const GRIPS: Record<WeaponId, { right: Partial<Record<RightPose, HandGrip>> & { 
   sniper: {
     right: {
       // The stock runs on behind the grip as a bar, so the thumb cannot come round behind it: it lies forward along the top of the bar.
-      grip: pistolGrip([0, -0.073, 0.021], [0.0175, 0.05, 0.024], -0.59, [0, -0.05, -0.058], [-0.35, 0.25, -0.9], 0.006),
+      grip: { ...pistolGrip([0, -0.073, 0.021], [0.0175, 0.05, 0.024], -0.59, [0, -0.05, -0.058], [0.02, 0.3, -0.95], 0.006), thumbRound: [0, -0.02, -0.04], thumbAside: 0.3 },
       // The bolt knob is a stub 8 mm proud of the receiver's right side: pinched, as a real one is,
       // the index hooked under its front and the thumb's pad pressing on top, the other fingers
       // curled into the palm out of the way.
@@ -280,20 +288,30 @@ const GRIPS: Record<WeaponId, { right: Partial<Record<RightPose, HandGrip>> & { 
   // edge side and up the far flat, thumb over the spine side. No trigger: every finger wraps.
   knife: {
     right: {
-      pinch: {
-        part: { center: [0, 0.009, -0.018], half: [0.006, 0.009, 0.045], round: 0.004 },
-        palm: [0.019, 0.012, -0.015], facing: [-1, 0, 0],
-        thumbSide: [0, 0.25, -1], thumb: [-0.65, 0.25, -1],
-        press: 0.003, pinch: true,
-      },
-      // The balisong's two handles together: 12 mm across, 38 mm deep, 150 mm long.
+      // Clasped like a card, as a flipper holds one: the thumb laid along the near flat toward the
+      // blade, the fingers across the far one and over its edge, the other edge in the web of the hand.
       grip: {
         part: { center: [0, 0, 0.005], half: [0.0062, 0.019, 0.075], round: 0.004 },
-        palm: [0.022, 0, 0.012],
-        facing: [-1, 0, 0],
-        thumbSide: [0, 0.2, -1],
-        thumb: [-0.5, 0.45, -1],
-        press: 0.006,
+        palm: [-0.006, -0.02, 0.022],
+        facing: [-0.12, 1, 0],
+        thumbSide: [0.62, 0, -0.78],
+        thumb: [0.12, 0.42, -0.9],
+        thumbRound: [-0.03, 0.004, -0.05],
+        press: 0.007,
+        search: { yaw: 0.2, roll: 0.25, tilt: 0.2, along: 0.012, across: 0.01 },
+      },
+      // One handle by its end beside the pins, between the pads of the thumb and the index; the other
+      // fingers hang loose. From here it can be let swing, turned over or handed to the open fingers.
+      pinch: {
+        part: { center: [0, 0, -0.05], half: [0.0062, 0.012, 0.03], round: 0.004 },
+        palm: [-0.012, -0.05, -0.02],
+        facing: [-0.1, 1, 0],
+        thumbSide: [0.55, 0, -0.84],
+        thumb: [0.15, 0.6, -0.8],
+        triggerAt: [-0.009, -0.002, -0.05],
+        thumbAt: [0.009, -0.002, -0.046],
+        against: "part", pinch: true,
+        search: { yaw: 0.7, roll: 0.7, tilt: 0.5, along: 0.035, across: 0.035 },
       },
     },
     left: {
@@ -342,6 +360,37 @@ const GRIPS: Record<WeaponId, { right: Partial<Record<RightPose, HandGrip>> & { 
       },
     },
   },
+  // Held as one is thrown: the lever down the palm, the fingers right round the far side and the
+  // thumb across the near one, the fuse and its ring clear above them.
+  grenade: {
+    right: {
+      grip: {
+        part: { center: [0, 0, 0], half: [0.034, 0.04, 0.034], round: 0.034 },
+        palm: [0.05, -0.02, 0.002],
+        facing: [-1, 0, -0.12],
+        thumbSide: [0, 1, 0.12],
+        thumb: [-0.5, 0.62, 0.45],
+        thumbRound: [0, 0.01, 0],
+        press: 0.006,
+        // Fitted closest it would creep up over the fuse.
+        search: { yaw: 0.12, roll: 0.15, tilt: 0.1, along: 0.006, across: 0.004 },
+      },
+    },
+    left: {
+      // The ring by its far edge, in from the left: the index behind it, the thumb in front.
+      support: {
+        part: { center: [RING_EDGE[0] + 0.011, RING_EDGE[1], 0], half: [0.0125, 0.0125, 0.0014], round: 0.001 },
+        palm: [RING_EDGE[0] - 0.036, RING_EDGE[1] - 0.034, -0.046],
+        facing: [0, 0.05, 1],
+        thumbSide: [-0.5, 0.86, 0],
+        thumb: [0.7, 0.55, 0.35],
+        triggerAt: [RING_EDGE[0], RING_EDGE[1], -0.0016],
+        thumbAt: [RING_EDGE[0], RING_EDGE[1], 0.0016],
+        against: "part", pinch: true,
+        search: { yaw: 0.7, roll: 0.7, tilt: 0.5, along: 0.035, across: 0.035 },
+      },
+    },
+  },
 };
 
 const FINGERS = ["index", "middle", "ring", "pinky"] as const;
@@ -354,8 +403,6 @@ const PALM = [0.04, 0.065, -0.004] as const;
 const CONTACT = 0.0005;
 /** A finger's bone never comes closer than this (m) to the gun, whatever its skin does between vertices. */
 const CORE = 0.0045;
-/** Share of a finger's full curl closed per step: its tip moves well under a millimetre. */
-const CURL_STEP = 0.003;
 /** Distance the hand moves per step while it is pushed onto the gun (m). */
 const SEAT_STEP = 0.0005;
 /** The hand starts this far off the gun (m) before it is pushed on. */
@@ -391,8 +438,8 @@ const DIRECTIONS = (() => {
 })();
 
 /** The gun as the player sees it up close, everything seated, as one triangle soup in weapon space. */
-function gunSurface(templates: WeaponTemplates, weapon: WeaponId, part?: string) {
-  const gun = cloneWeapon(templates, weapon, true);
+function gunSurface(templates: WeaponTemplates, weapon: HeldId, part?: string) {
+  const gun = weapon === "grenade" ? createHandGrenade().group : cloneWeapon(templates, weapon, true);
   gun.updateMatrixWorld(true);
   const positions: number[] = [];
   const v = new THREE.Vector3();
@@ -505,6 +552,7 @@ function handSkin(inst: CharacterInstance, hand: THREE.Bone) {
   const seen = new Set<string>();
   const v = new THREE.Vector3();
   for (const mesh of inst.meshes) {
+    if (mesh.name !== VIEW_ARMS) continue;
     const geometry = mesh.geometry;
     const position = geometry.getAttribute("position"), skinIndex = geometry.getAttribute("skinIndex"), skinWeight = geometry.getAttribute("skinWeight");
     if (!position || !skinIndex || !skinWeight) continue;
@@ -596,8 +644,8 @@ const AXIS_Y = new THREE.Vector3(0, 1, 0);
 const AXIS_Z = new THREE.Vector3(0, 0, 1);
 
 /** Seated origin of a frame in weapon space. */
-function frameOrigin(weapon: WeaponId, frame: HandFrame): V3 {
-  if (frame === "gun") return [0, 0, 0];
+function frameOrigin(weapon: HeldId, frame: HandFrame): V3 {
+  if (frame === "gun" || weapon === "grenade") return [0, 0, 0];
   if (frame === "shell") return SHELL_SEATS[weapon]!.port;
   return WEAPON_PARTS[weapon]![frame]!.pivot;
 }
@@ -606,14 +654,21 @@ interface Chain { name: string; bones: THREE.Bone[]; links: SkinVert[][]; trigge
 
 const round = (values: ArrayLike<number>, digits: number) => Array.from(values, (v) => Number(v.toFixed(digits)));
 
-export function solveGrips(template: CharacterTemplate, templates: WeaponTemplates, weapon: WeaponId): BakeResult {
+/** The hand poses each gun has, as "right.grip", "left.mag"... */
+export function gripNames(weapon: HeldId) {
+  return (["right", "left"] as const).flatMap((side) => Object.keys(GRIPS[weapon][side]).map((pose) => `${side}.${pose}`));
+}
+
+/** Solves a gun's hand poses, or `only` one of them ("right.grip"). */
+export function solveGrips(template: CharacterTemplate, templates: WeaponTemplates, weapon: HeldId, only?: string): BakeResult {
   const t0 = performance.now();
   // Solve on a bind-pose copy whose hands are detached, so "world" here is weapon space.
   const inst = instantiateCharacter(template, 0);
+  wearViewArms(inst);
   inst.root.updateMatrixWorld(true);
   const spec = GRIPS[weapon];
   const gun = cached(gunField(gunSurface(templates, weapon)));
-  const handle = weapon === "knife" ? cached(gunField(gunSurface(templates, weapon, "safe"))) : gun;
+  const handle = weapon === "knife" ? cached(gunField(gunSurface(templates, weapon, "bite"))) : gun;
   const fingers = { r: [] as string[], l: [] as string[] };
   const report: Record<string, HandReport> = {};
 
@@ -645,6 +700,7 @@ export function solveGrips(template: CharacterTemplate, templates: WeaponTemplat
 
     const poses = {} as Record<K, BakedHand>;
     for (const name of Object.keys(grips) as K[]) {
+      if (only && only !== `${side === "r" ? "right" : "left"}.${name}`) continue;
       const g = grips[name];
       const part = partField(g.part);
       const field: Field = g.against === "part" ? part : g.against === "both" ? (p) => Math.min(gun(p), part(p)) : g.pinch ? handle : gun;
@@ -656,6 +712,7 @@ export function solveGrips(template: CharacterTemplate, templates: WeaponTemplat
       const aimed = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(_x, _y, _z));
       const along = _y.clone(), across = _z.clone();
       const palmAt = new THREE.Vector3(side === "r" ? -PALM[0] : PALM[0], PALM[1], PALM[2]).multiply(scale);
+      const wrap = g.thumbRound ? { ...g.part, center: g.thumbRound } : g.part;
       const thumbDir = new THREE.Vector3(...g.thumb).normalize();
       const triggered = (c: Chain) => c.trigger && !!(g.triggerAt || g.trigger);
       const turn = new THREE.Quaternion();
@@ -686,13 +743,14 @@ export function solveGrips(template: CharacterTemplate, templates: WeaponTemplat
           }
           if (g.press) move(g.press);
         }
+        let beside: [number, number] | null = null;
         for (const chain of chains) {
           if (chain.thumb && g.thumbAt) thumbMiss = reachThumb(chain, onHammer(g.thumbAt, g.hammer ?? 0), field);
-          else if (chain.thumb) { aimThumb(chain.bones, thumbDir, g.part); pressThumb(chain, thumbDir, g.part, field, thorough, g.press, g.thumbAside); }
+          else if (chain.thumb) { aimThumb(chain.bones, thumbDir, wrap); pressThumb(chain, thumbDir, wrap, field, thorough, g.press, g.thumbAside); }
           else if (chain.trigger && g.triggerAt) triggerMiss = reachTrigger(chain, new THREE.Vector3(...g.triggerAt));
           else if (chain.trigger && g.trigger) g.trigger.forEach((angle, j) => curl(chain.bones[j], angle));
-          else if (g.pinch && !chain.trigger) closeFinger(chain, field, [0.42, 0.55, 0.36]);
-          else closeFinger(chain, field);
+          else if (g.pinch && !chain.trigger) AT_REST[chain.name].forEach((angle, j) => curl(chain.bones[j], angle));
+          else beside = closeFinger(chain, field, beside, thorough);
         }
       };
       /** The skin that should end up on the gun: the palm, the thumb and the fingers that wrap it. */
@@ -721,10 +779,10 @@ export function solveGrips(template: CharacterTemplate, templates: WeaponTemplat
       bone.position.set(0, 0, 0);
       bone.updateMatrixWorld(true);
       palmVerts = handVerts.filter((vert) => skinPosition(vert, _p).dot(facing) > 0.012);
-      if (g.against !== "part") {
+      if (g.against !== "part" || g.search) {
         const reach = { ...SEARCH, ...g.search };
         let bestScore = judge(best);
-        for (const share of [0.5, 0.25]) {
+        for (const share of g.against === "part" ? [0.5, 0.25, 0.5, 0.25, 0.12] : [0.5, 0.25]) {
           for (const key of Object.keys(reach) as (keyof Fit)[]) {
             if (!reach[key]) continue;
             for (const d of [-2, -1, 1, 2]) {
@@ -765,7 +823,7 @@ export function solveGrips(template: CharacterTemplate, templates: WeaponTemplat
   /** A point on the fallen hammer, where it is once the hammer has rolled back `angle`. */
   const onHammer = (point: V3, angle: number) => {
     const at = new THREE.Vector3(...point);
-    if (!angle) return at;
+    if (!angle || weapon === "grenade") return at;
     const gun = cloneWeapon(templates, weapon, true);
     gun.updateMatrixWorld(true);
     const hammer = gun.getObjectByName("hammer");
@@ -796,42 +854,97 @@ function touching(chain: Chain, j: number, field: Field) {
   return false;
 }
 
+/** The end joint of a finger cannot be bent on its own: it goes this share of the way the middle one does. */
+const TIP_FOLLOWS = 0.55, TIP_LEAST = 0.4, TIP_MOST = 0.75;
+/** How deep (m) each segment's padding gives before the gun stops it: a lot at the root of the finger, hardly any at its tip. */
+const GIVES = [-0.0045, -0.0018, -0.0006];
+
+function pressed(chain: Chain, field: Field) {
+  for (let j = 0; j < 3; j++) for (const vert of chain.links[j]) if (field(skinPosition(vert, _p)) < GIVES[j]) return true;
+  for (let j = 1; j < 3; j++) {
+    _a.setFromMatrixPosition(chain.bones[j].matrixWorld);
+    _b.setFromMatrixPosition(chain.bones[j + 1].matrixWorld);
+    for (const k of [0.3, 0.6, 0.9]) if (field(_p.lerpVectors(_a, _b, k)) < CORE * 0.7) return true;
+  }
+  return false;
+}
+
 /**
- * Wraps a finger round the gun a joint at a time, knuckle first: each joint bends until the
- * segment it carries (or one beyond it) meets the surface, so every segment ends up lying on the
- * gun instead of only the fingertip reaching it. A finger swung in dead straight can catch
- * its tip on something well past what it is meant to hold, so it is also tried starting part
- * curled, as a hand closes; whichever start leaves most of the finger on the gun is kept.
+ * Closes a finger round the gun as a finger closes: the knuckle and the middle joint bend, the end
+ * joint follows the middle one, and it does much what the finger beside it does (`beside`, its
+ * knuckle and middle joint). Of every way of doing that without going into the gun, it takes the
+ * one that lays most of the finger on it. Returns the two angles.
  */
-function closeFinger(chain: Chain, field: Field, limits = MAX_CURL, first = 0) {
+function closeFinger(chain: Chain, field: Field, beside: readonly [number, number] | null, thorough: boolean): [number, number] {
   const bones = chain.bones;
   const base = bones.slice(0, 3).map((x) => x.quaternion.clone());
-  const angle = [0, 0, 0];
-  const set = (j: number, to: number) => { angle[j] = to; bones[j].quaternion.copy(base[j]).multiply(_q.setFromAxisAngle(AXIS_X, to)); bones[j].updateMatrixWorld(true); };
-  const stopped = (j: number) => { for (let k = j; k < 3; k++) if (touching(chain, k, field)) return true; return false; };
-  let best: number[] | null = null, bestScore = -Infinity;
-  for (const start of first === 0 ? [0, 0.25, 0.5, 0.75] : [0]) {
-    for (let j = 2; j >= first; j--) set(j, j > first ? start * limits[j - first] : 0);
-    if (start > 0 && stopped(first)) continue;
-    for (let j = first; j < 3; j++) {
-      if (stopped(j)) continue;
-      const limit = limits[j - first], step = CURL_STEP * limit;
-      // In big steps until it meets the gun, then the last of the way in small ones.
-      let at = angle[j];
-      for (const by of [step * 4, step]) {
-        while (at + by <= limit) {
-          set(j, at + by);
-          if (stopped(j)) break;
-          at += by;
-        }
-      }
-      set(j, at);
+  const bend = (j: number, to: number) => bones[j].quaternion.copy(base[j]).multiply(_q.setFromAxisAngle(AXIS_X, to));
+  const set = (a: number, b: number, c = b * TIP_FOLLOWS) => { bend(0, a); bend(1, b); bend(2, Math.min(c, MAX_CURL[2])); bones[0].updateMatrixWorld(true); };
+  const step = thorough ? 0.035 : 0.09;
+  let best = { a: 0.2, b: 0.3, c: 0.165, score: -Infinity };
+  for (let a = 0; a <= 1.45; a += thorough ? 0.07 : 0.18) {
+    set(a, 0);
+    let b = 0;
+    // A knuckle bent this far may already be against the gun with the rest straight: then it has to start curled.
+    if (pressed(chain, field)) {
+      while (b < 1.9 && pressed(chain, field)) set(a, b += step * 2);
+      if (b >= 1.9) continue;
     }
-    let score = 0;
-    for (let j = first; j < 3; j++) score += nearness(chain.links[j], field);
-    if (score > bestScore + 1e-6) { bestScore = score; best = [...angle]; }
+    while (b + step <= 1.9) {
+      set(a, b + step);
+      if (pressed(chain, field)) { set(a, b); break; }
+      b += step;
+    }
+    let score = nearness(chain.links[0], field) * 0.7 + nearness(chain.links[1], field) + nearness(chain.links[2], field) * 1.2;
+    // A closed hand bends its middle joints rather more than its knuckles, and its fingers together.
+    score -= Math.abs(b - (0.25 + a * 1.05)) * 0.35;
+    if (beside) score -= Math.abs(a - beside[0]) * 0.9 + Math.abs(b - beside[1]) * 0.45;
+    if (score > best.score) best = { a, b, c: b * TIP_FOLLOWS, score };
   }
-  if (best) for (let j = 2; j >= first; j--) set(j, best[j]);
+  if (best.score === -Infinity) { set(best.a, best.b); return [best.a, best.b]; }
+  if (thorough) {
+    // The pad of the tip is laid on by what play the end joint has.
+    let near = -Infinity;
+    for (let k = TIP_LEAST; k <= TIP_MOST + 1e-9; k += 0.05) {
+      set(best.a, best.b, best.b * k);
+      const on = pressed(chain, field) ? -1 : nearness(chain.links[2], field) - Math.abs(k - TIP_FOLLOWS) * 0.3;
+      if (on > near) { near = on; best.c = best.b * k; }
+    }
+  }
+  set(best.a, best.b, best.c);
+  return [best.a, best.b];
+}
+
+/** Fingers with nothing to hold hang as a resting hand's do, each curled a little more than the last. */
+const AT_REST: Record<string, readonly [number, number, number]> = { index: [0.3, 0.42, 0.24], middle: [0.42, 0.52, 0.29], ring: [0.52, 0.56, 0.31], pinky: [0.6, 0.52, 0.3] };
+
+/** Bends the thumb's two end joints down onto the gun, the last one no further than it can go for what the other does. */
+function bendThumb(chain: Chain, field: Field) {
+  const [, middle, tip] = chain.bones;
+  const base = [middle.quaternion.clone(), tip.quaternion.clone()];
+  const set = (b: number, c: number) => {
+    middle.quaternion.copy(base[0]).multiply(_q.setFromAxisAngle(AXIS_X, b));
+    tip.quaternion.copy(base[1]).multiply(_q.setFromAxisAngle(AXIS_X, c));
+    middle.updateMatrixWorld(true);
+  };
+  const stopped = () => touching(chain, 1, field) || touching(chain, 2, field);
+  let at = 0;
+  const share = (k: number) => [k * THUMB_MAX_CURL[0], k * THUMB_MAX_CURL[1]] as const;
+  while (at < 1) {
+    set(...share(at + 0.02));
+    if (stopped()) break;
+    at += 0.02;
+  }
+  set(...share(at));
+  // The end joint goes on alone for a little, until its pad is down too.
+  const [b, c] = share(at);
+  let more = 0;
+  while (more < 0.35) {
+    set(b, c + more + 0.02);
+    if (touching(chain, 2, field)) break;
+    more += 0.02;
+  }
+  set(b, c + more);
 }
 
 /** Curls and spreads the index finger so its pad rests at `target`, on the trigger. Returns how far it ends up from it. */
@@ -947,7 +1060,7 @@ function pressThumb(chain: Chain, dir: THREE.Vector3, part: Part, field: Field, 
   const [t1, t2, t3] = chain.bones;
   const base = _v.setFromMatrixPosition(t1.matrixWorld).clone();
   const toward = new THREE.Vector3(...part.center).sub(base).projectOnPlane(dir);
-  if (toward.lengthSq() < 1e-8) { closeFinger(chain, field, THUMB_MAX_CURL, 1); return; }
+  if (toward.lengthSq() < 1e-8) { bendThumb(chain, field); return; }
   toward.normalize();
   const axis = new THREE.Vector3().crossVectors(dir, toward).normalize();
   const start = [t1, t2, t3].map((x) => x.quaternion.clone());
@@ -972,14 +1085,14 @@ function pressThumb(chain: Chain, dir: THREE.Vector3, part: Part, field: Field, 
         if (inside()) { set(angle -= step); break; }
       }
     }
-    closeFinger(chain, field, THUMB_MAX_CURL, 1);
+    bendThumb(chain, field);
     return;
   }
   let best = { to: 0, aside: 0, score: -Infinity };
   const judge = (to: number, aside: number) => {
     set(to, aside);
     if (inside()) return -Infinity;
-    closeFinger(chain, field, THUMB_MAX_CURL, 1);
+    bendThumb(chain, field);
     // Straying from where the hold aimed the thumb costs a little, so it stays a thumb's place to be.
     return nearness(chain.links[1], field) + nearness(chain.links[2], field) + 0.4 * nearness(chain.links[0], field) - (Math.abs(to) + Math.abs(aside)) * 0.25;
   };
@@ -1064,6 +1177,7 @@ export function gunTopView(templates: WeaponTemplates, weapon: WeaponId, y: numb
  */
 export function handLayout(template: CharacterTemplate) {
   const inst = instantiateCharacter(template, 0);
+  wearViewArms(inst);
   inst.root.updateMatrixWorld(true);
   const hand = inst.bones.get("hand_r")!;
   const skin = handSkin(inst, hand);

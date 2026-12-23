@@ -1,5 +1,4 @@
 import { CloseCode, Room, ServerError, type Client } from "colyseus";
-import type RAPIER_NS from "@dimforge/rapier3d-compat";
 import { MatchState, PlayerState, GrenadeState } from "../game/shared/schema";
 import {
   TICK_MS, MAX_REWIND_MS, MAX_HEALTH, MAX_SHIELD, SHIELD_STREAK, REGEN_DELAY_MS, REGEN_PER_SEC, RESPAWN_MS, SPAWN_PROTECTION_MS,
@@ -7,7 +6,7 @@ import {
   CROUCH_EYE_HEIGHT, SLIDE_EYE_HEIGHT, SPRINT_SPEED, DASH_SPEED, DASH_SECONDS, DASH_KILLS, DASH_MAX, DASH_REFILL, ROOM_SIZES, SCORE_LIMITS, type GameMode,
 } from "../game/shared/constants";
 import { WEAPONS, PRIMARIES, MELEES, GRENADE, damageAt, fireIntervalMs, isBackstab, isMelee, reloadMs, reloadNeed, reloadedRounds, type MeleeId, type WeaponId } from "../game/shared/weapons";
-import { GRENADE_STEP_HZ, LANDED_DAMPING, LANDED_MIN_IMPACT, blastDistance, createGrenadeBody, grenadeVelocity, impactSpeed } from "../game/shared/grenade";
+import { GRENADE_STEP_HZ, blastDistance, grenadeVelocity, nearestSurface, stepGrenade, throwBall, type GrenadeBall } from "../game/shared/grenade";
 import { PoseHistory } from "../game/shared/lagcomp";
 import { MOVING_SPEED, rayVsPose, slideYaw, type HitPart, type Pose } from "../game/shared/hitboxes";
 import { claimFits } from "../game/shared/hitclaim";
@@ -80,15 +79,12 @@ export interface ServerPlayer {
 }
 
 interface LiveGrenade {
-  /** Velocity at the last tick, to tell when it strikes something. */
-  vel: V3;
+  /** It flies as the thrower's aiming arc showed: both move it with stepGrenade. */
+  ball: GrenadeBall;
   /** No impact sound before this: a settling grenade would rattle every tick. */
   clinkAt: number;
-  /** It has struck something and drags to a stop near there (LANDED_DAMPING). */
-  landed?: boolean;
   id: string;
   owner: string;
-  body: RAPIER_NS.RigidBody;
   explodeAt: number;
 }
 
@@ -549,7 +545,6 @@ export class MatchRoom extends Room<{ state: MatchState; metadata: RoomMeta }> {
       this.state.phaseEndsAt = 0;
       this.balanceBots();
       for (const p of this.players.values()) { p.st.alive = false; p.respawnAt = 0; }
-      for (const g of this.grenades.values()) this.world.removeRigidBody(g.body);
       this.grenades.clear(); this.state.grenades.clear();
       void this.unlock();
     }
@@ -1175,10 +1170,9 @@ export class MatchRoom extends Room<{ state: MatchState; metadata: RoomMeta }> {
   private spawnGrenade(p: ServerPlayer, origin: V3, vel: V3, cooked: number) {
     p.grenades--;
     p.cookingSince = 0;
-    const body = createGrenadeBody(RAPIER, this.world, origin, vel);
     const id = `g${++this.grenadeSeq}`;
     // A grenade cooked to the end goes off in the hand, a moment after it is dropped.
-    this.grenades.set(id, { id, owner: p.id, body, explodeAt: now() + GRENADE.fuseMs - clamp(cooked, 0, GRENADE.fuseMs - 50), vel, clinkAt: 0 });
+    this.grenades.set(id, { id, owner: p.id, ball: throwBall(origin, vel), explodeAt: now() + GRENADE.fuseMs - clamp(cooked, 0, GRENADE.fuseMs - 50), clinkAt: 0 });
     const gs = new GrenadeState();
     gs.owner = p.id;
     gs.x = origin[0]; gs.y = origin[1]; gs.z = origin[2];
@@ -1187,20 +1181,17 @@ export class MatchRoom extends Room<{ state: MatchState; metadata: RoomMeta }> {
 
   private stepGrenades(t: number) {
     if (this.grenades.size === 0) return;
-    // Rapier steps 1/60 s at a time: enough steps for one tick keep grenades flying in real time.
-    for (let i = 0; i < Math.round(GRENADE_STEP_HZ * TICK_MS / 1000); i++) this.world.step();
+    const nearest = nearestSurface(this.world);
     for (const g of [...this.grenades.values()]) {
-      const pos = g.body.translation();
+      let speed = 0;
+      for (let i = 0; i < Math.round(GRENADE_STEP_HZ * TICK_MS / 1000); i++) speed = Math.max(speed, stepGrenade(g.ball, nearest));
+      const [x, y, z] = g.ball.p;
       const gs = this.state.grenades.get(g.id);
-      if (gs) { gs.x = pos.x; gs.y = pos.y; gs.z = pos.z; }
-      if (t >= g.explodeAt) { this.explode(g, [pos.x, pos.y, pos.z]); continue; }
-      const v = g.body.linvel(), vel: V3 = [v.x, v.y, v.z];
-      const speed = impactSpeed(g.vel, vel, TICK_MS / 1000);
-      g.vel = vel;
-      if (!g.landed && speed >= LANDED_MIN_IMPACT) { g.landed = true; g.body.setLinearDamping(LANDED_DAMPING); }
+      if (gs) { gs.x = x; gs.y = y; gs.z = z; }
+      if (t >= g.explodeAt) { this.explode(g, g.ball.p); continue; }
       if (speed >= CLINK_MIN_SPEED && t >= g.clinkAt) {
         g.clinkAt = t + CLINK_GAP_MS;
-        this.broadcast("grenade:hit", { x: pos.x, y: pos.y, z: pos.z, speed } satisfies GrenadeHitEvent);
+        this.broadcast("grenade:hit", { x, y, z, speed } satisfies GrenadeHitEvent);
       }
     }
   }
@@ -1208,7 +1199,6 @@ export class MatchRoom extends Room<{ state: MatchState; metadata: RoomMeta }> {
   private explode(g: LiveGrenade, at: V3) {
     this.grenades.delete(g.id);
     this.state.grenades.delete(g.id);
-    this.world.removeRigidBody(g.body);
     this.broadcast("explosion", { id: this.grenadeSeq, x: at[0], y: at[1], z: at[2] });
     const owner = this.players.get(g.owner) ?? null;
     const lift: V3 = [at[0], at[1] + 0.25, at[2]];
