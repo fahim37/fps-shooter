@@ -1,8 +1,7 @@
-import { WEAPONS, roundSeats, type GunId, type WeaponId } from "../../shared/weapons";
+import { WEAPONS, roundSeats, type WeaponId } from "../../shared/weapons";
 import type { MapId } from "../../shared/map/types";
 import { assetUrl } from "../assets/url";
 import { SHOTGUN_RELOAD_CUES, cycleStrokes, cutContact, swingSeconds, type BladeCue } from "../player/handling";
-import { SoundBank, type SoundName } from "./audioSounds";
 
 type V3 = { x: number; y: number; z: number };
 
@@ -18,8 +17,6 @@ const FAR_FROM = 20, FAR_TO = 70, FAR_LEVEL = 0.5;
 /** A map's ambient bed in the mix, and the trim on every footstep (own and other players'). */
 const MAP_BED_LEVEL = 1;
 const FOOTSTEP_LEVEL = 0.7;
-/** Brings a baked footfall to the level it is asked for. */
-const STEP_GAIN = 5.3;
 
 /** One ambient bed: looping sources into one fader, plus timers for its occasional events. */
 interface Bed { key: BedKey; out: GainNode; sources: AudioScheduledSourceNode[]; timers: Set<Timer> }
@@ -39,42 +36,34 @@ const LOBBY_HANDOFF_MS = 400;
 /** Events that unlock audio in browsers (touch only counts on release). */
 const GESTURES = ["pointerdown", "pointerup", "keydown", "touchend"] as const;
 
-/** How loud each gun is in your own hands and in someone else's, and the echo their shots leave. */
-const SHOTS: Record<GunId, { own: number; level: number; echo: number }> = {
-  ar: { own: 0.56, level: 1.5, echo: 0.015 },
-  smg: { own: 0.41, level: 1, echo: 0.009 },
-  shotgun: { own: 0.7, level: 1.7, echo: 0.03 },
-  sniper: { own: 1.15, level: 3, echo: 0.048 },
-  pistol: { own: 0.8, level: 2, echo: 0.027 },
-};
-/** Your own shot's echo, against the shot. */
-const OWN_ECHO = 0.09;
-/** Past this far (m) a shot's echo is that of a gun down the street: the report arrives inside it, smeared and dull. */
-const FAR_ECHO = 35;
-/** By then only this much is left of the report itself. */
-const FAR_REPORT = 0.5;
-/** Spent brass lands about this long after it leaves the gun (s). */
-const CASE_FALL = 0.62;
+interface ShotVoice {
+  crack: number; // high-frequency snap level
+  body: number; // mid noise level
+  thump: number; // low sine thump level
+  pitch: number; // filter frequency multiplier
+  length: number; // seconds of the body burst
+  tail: number; // reverb send
+  boom?: number; // level of a low blast rolling off under the shot
+}
+
+/** Seconds a shot's boom takes to roll off. */
+const BOOM_SECONDS = 0.65;
 /** A bullet passing within this far (m) of the listener is heard going by. */
 export const WHIZ_RANGE = 2.8;
-/** A grenade's blast in the mix, and what the place answers. */
-const BLAST_LEVEL = 2.2, BLAST_ECHO = 0.25;
 /** A blast within this far (m) dulls the hearing for a moment. */
 const DEAFEN_RANGE = 9;
 
+/** One metal part meeting another: its ring (Hz), level and the thud through the gun (Hz). */
+type Clack = [freq: number, level: number, thud: number];
 /** How a gun's action sounds opening and closing. */
-const ACTIONS: Partial<Record<WeaponId, [open: SoundName, close: SoundName]>> = {
-  shotgun: ["pumpBack", "pumpHome"],
-  sniper: ["boltBack", "boltHome"],
+const ACTIONS: Partial<Record<WeaponId, [open: Clack, close: Clack]>> = {
+  shotgun: [[1150, 0.34, 170], [1750, 0.5, 230]],
+  sniper: [[2100, 0.22, 300], [2900, 0.3, 360]],
   // The two clicks of a single-action hammer coming to full cock.
-  pistol: ["cockHalf", "cockFull"],
+  pistol: [[2400, 0.3, 320], [3200, 0.38, 420]],
 };
-/** What a reload of a gun with a box magazine sounds like, and when (fractions of it), on the beats of its clip in handling.ts. */
-const MAG_CUES: typeof SNIPER_CUES = [[0.155, "magOut"], [0.638, "magIn"], [0.83, "chargeBack"], [0.862, "chargeHome"]];
-/** The straight-pull rifle's bolt is drawn first and only sent home on the fresh magazine. */
-const SNIPER_CUES: [at: number, sound: SoundName, level?: number][] = [[0.17, "boltBack", 0.6], [0.25, "magOut"], [0.608, "magIn"], [0.8, "boltHome", 0.6]];
-/** The revolver's hammer goes to half cock this long into its reload, and to full cock this long before the end (fractions of a full one). */
-const HALF_COCK = 0.065, FULL_COCK = 0.06;
+/** A shell thumbed into the shotgun's loading port. */
+const SHELL_IN: Clack = [1900, 0.26, 210];
 
 /** Sounds nearer than this (m) use HRTF; farther ones use the far cheaper equal-power panning. */
 const HRTF_RANGE = 20;
@@ -82,17 +71,25 @@ const MAX_HRTF = 8;
 /** Spatial sounds alive at once; past this only loud (near) ones still start. */
 const MAX_SPATIAL = 40;
 const LOUD_ENOUGH = 0.3;
-/** Echoes ringing at once. In a firefight the oldest, nearly gone and well covered, makes way for a new one. */
-const MAX_ECHOES = 12;
 
 /** One playing sound: its routing is cut when it ends so the audio thread stops processing it. */
 interface Voice { end: number; nodes: AudioNode[]; spatial: boolean; hrtf: boolean }
 
+const SHOTS: Record<WeaponId, ShotVoice> = {
+  ar: { crack: 0.9, body: 1, thump: 0.9, pitch: 1, length: 0.16, tail: 0.55 },
+  smg: { crack: 0.8, body: 0.8, thump: 0.6, pitch: 1.3, length: 0.11, tail: 0.4 },
+  shotgun: { crack: 0.85, body: 1.2, thump: 1.3, pitch: 0.7, length: 0.24, tail: 0.9, boom: 0.8 },
+  // An anti-materiel round: the heaviest crack, and a blast rolling off long after it.
+  sniper: { crack: 1.3, body: 1.3, thump: 1.6, pitch: 0.75, length: 0.38, tail: 1.2, boom: 1 },
+  pistol: { crack: 1, body: 1.15, thump: 1.2, pitch: 0.8, length: 0.2, tail: 0.85, boom: 0.45 },
+  // Blades are never shot: they swing (see `swing`). Kept only so every weapon has a voice.
+  knife: { crack: 0, body: 0, thump: 0, pitch: 1, length: 0.05, tail: 0 },
+  katana: { crack: 0, body: 0, thump: 0, pitch: 1, length: 0.05, tail: 0 },
+};
+
 /**
  * Procedural sound engine: layered gunshots with an outdoor echo, spatial panning with distance
- * filtering, footsteps, UI sounds and a per-map ambient bed. What a match plays all the time is
- * worked out once and kept (see audioSounds.ts), so a shot costs a buffer or two instead of a
- * graph of filters; the rest is built as it plays. The one audio file is the menu theme.
+ * filtering, footsteps, UI sounds and a per-map ambient bed. The one audio file is the menu theme.
  */
 export class AudioEngine {
   ctx: AudioContext | null = null;
@@ -101,7 +98,6 @@ export class AudioEngine {
   private reverb!: ConvolverNode;
   private reverbGain!: GainNode;
   private noise!: AudioBuffer;
-  private bank: SoundBank | null = null;
   /** Which bed should play: set by `lobby()` and `setMap()`, started once audio is unlocked. */
   private mode: "off" | "lobby" | "match" = "off";
   private map: MapId = "village";
@@ -114,10 +110,6 @@ export class AudioEngine {
   private voices: Voice[] = [];
   /** The local gun's pump, bolt or shell-loading sounds still to play. */
   private working: Voice | null = null;
-  /** Your own last shot: the next one takes its place instead of piling onto it. */
-  private lastShot: { report: AudioParam; echo: AudioParam; echoLevel: number } | null = null;
-  /** The echoes still ringing, oldest first. */
-  private echoes: { voice: Voice; gain: AudioParam }[] = [];
   /** Your own slide scraping along the ground, until it ends. */
   private sliding: { voice: Voice; gain: GainNode } | null = null;
   /** Everything but the menu bed passes through this: it closes for a moment after a blast close by. */
@@ -177,8 +169,6 @@ export class AudioEngine {
     this.noise = ctx.createBuffer(1, len, ctx.sampleRate);
     const d = this.noise.getChannelData(0);
     for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
-    this.bank = new SoundBank(ctx);
-    this.bank.warm();
     ctx.onstatechange = () => { if (ctx.state === "running") this.disarm?.(); };
     this.applyBed();
   }
@@ -210,8 +200,7 @@ export class AudioEngine {
     this.applyBed();
     for (const v of this.voices) for (const n of v.nodes) n.disconnect();
     this.voices = [];
-    this.sliding = this.lastShot = null;
-    this.echoes = [];
+    this.sliding = null;
     this.listenerSynced = false;
   }
 
@@ -313,10 +302,9 @@ export class AudioEngine {
   /**
    * Input for a sound at `pos` (non-spatial when omitted) lasting `seconds` from `delay`, or null
    * when many sounds already play and this one would be faint. Returns the input node, the
-   * distance and the voice, to which reverb sends are added so they are cut with it. `dull` below 1
-   * takes that much more off the highs.
+   * distance and the voice, to which reverb sends are added so they are cut with it.
    */
-  private spatial(pos: V3 | undefined, seconds: number, delay = 0, dull = 1): [GainNode, number, Voice] | null {
+  private spatial(pos: V3 | undefined, seconds: number, delay = 0): [GainNode, number, Voice] | null {
     const ctx = this.ctx!;
     const bus = ctx.createGain();
     const voice: Voice = { end: ctx.currentTime + delay + seconds + 0.1, nodes: [bus], spatial: !!pos, hrtf: false };
@@ -346,51 +334,11 @@ export class AudioEngine {
     // Air absorbs highs over distance.
     const lp = ctx.createBiquadFilter();
     lp.type = "lowpass";
-    lp.frequency.value = Math.max(900, (18000 * dull) / (1 + dist * 0.06));
+    lp.frequency.value = Math.max(900, 18000 / (1 + dist * 0.06));
     bus.connect(lp).connect(panner).connect(this.sfx);
     voice.nodes.push(lp, panner);
     this.voices.push(voice);
     return [bus, dist, voice];
-  }
-
-  /**
-   * Plays one of the takes of a baked sound into `out` so that it strikes at `at` (or straight away,
-   * partway in, when that has gone by). `pitch` also speeds it up. Returns when it ends.
-   */
-  private play(out: AudioNode, name: SoundName, at: number, level = 1, pitch = 0.97 + Math.random() * 0.06) {
-    const ctx = this.ctx!;
-    const [buffer, lead] = (this.bank ??= new SoundBank(ctx)).pick(name);
-    const src = ctx.createBufferSource();
-    src.buffer = buffer;
-    src.playbackRate.value = pitch;
-    let dest = out;
-    if (level !== 1) {
-      const g = ctx.createGain();
-      g.gain.value = level;
-      g.connect(out);
-      dest = g;
-    }
-    src.connect(dest);
-    const start = at - lead / pitch, late = Math.max(0, ctx.currentTime - start);
-    src.start(start + late, late * pitch);
-    return start + buffer.duration / pitch;
-  }
-
-  /** A sound's echo: heard all round rather than from where it was made, so it has a voice of its own. */
-  private echo(name: SoundName, at: number, level: number) {
-    const now = this.ctx!.currentTime, out = this.ctx!.createGain();
-    out.gain.value = level;
-    out.connect(this.sfx);
-    const voice: Voice = { end: this.play(out, name, at) + 0.05, nodes: [out], spatial: false, hrtf: false };
-    this.voices.push(voice);
-    this.echoes = this.echoes.filter((e) => e.voice.end > now);
-    if (this.echoes.length >= MAX_ECHOES) {
-      const oldest = this.echoes.shift()!;
-      oldest.gain.setTargetAtTime(0, now, 0.03);
-      oldest.voice.end = now + 0.2;
-    }
-    this.echoes.push({ voice, gain: out.gain });
-    return out.gain;
   }
 
   /** How much of a shot or blast `dist` metres away is kept. */
@@ -407,8 +355,6 @@ export class AudioEngine {
   }
 
   private env(g: GainNode, t: number, peak: number, attack: number, decay: number) {
-    // Silent from the start: at the default of 1, a source beginning a sample early would tick.
-    g.gain.value = 0.0001;
     g.gain.setValueAtTime(0.0001, t);
     g.gain.exponentialRampToValueAtTime(Math.max(peak, 0.0002), t + attack);
     g.gain.exponentialRampToValueAtTime(0.0001, t + attack + decay);
@@ -420,41 +366,79 @@ export class AudioEngine {
    */
   shot(weapon: WeaponId, pos?: V3, local = false, side: "ally" | "enemy" = "enemy") {
     const ctx = this.ctx;
-    // Blades are never shot: they swing (see `swing`).
-    if (!ctx || weapon === "knife" || weapon === "katana") return;
-    const v = SHOTS[weapon], ally = !local && side === "ally";
+    if (!ctx) return;
+    const v = SHOTS[weapon];
     const t = ctx.currentTime + 0.001;
-    const route = this.spatial(pos, 0.3, 0, ally ? 0.45 : 1);
+    const route = this.spatial(pos, Math.max(0.2, v.length, v.boom ? BOOM_SECONDS : 0) + 0.05);
     if (!route) return;
     const [out, dist, voice] = route;
-    const far = this.farTrim(dist), arrives = 1 - (1 - FAR_REPORT) * Math.max(0, Math.min(1, (dist - FAR_FROM) / (FAR_ECHO - FAR_FROM)));
-    out.gain.value = local ? v.own : v.level * far * arrives * (ally ? 0.82 : 1);
-    voice.end = this.play(out, `${weapon}:${local ? "own" : "shot"}`, t, 1, (ally ? 0.93 : 1) * (0.975 + Math.random() * 0.05));
-    const echoLevel = local ? v.own * OWN_ECHO : v.echo * (0.5 + Math.min(1, dist / 60)) * far;
-    const echo = this.echo(`${weapon}:${dist > FAR_ECHO ? "far" : "echo"}`, t, echoLevel);
-    if (!local) return;
-    // Held down, an automatic stays a string of separate shots: only the last one rings out in full.
-    const last = this.lastShot;
-    if (last) {
-      last.report.setTargetAtTime(0, t, 0.012);
-      // Unless it has already made way for newer ones (see MAX_ECHOES).
-      if (this.echoes.some((e) => e.gain === last.echo)) last.echo.setTargetAtTime(last.echoLevel * 0.4, t, 0.04);
-    }
-    this.lastShot = { report: out.gain, echo, echoLevel };
-    // An automatic's cases are heard landing beside you, most of all once the burst is over.
-    if (weapon === "ar" || weapon === "smg") this.casing("brass", CASE_FALL);
-  }
+    const far = this.farTrim(dist);
+    out.gain.value = far;
+    const ally = !local && side === "ally";
+    const gainMul = local ? 0.9 : ally ? 0.82 : 1;
+    const crackMul = local ? 1 : ally ? 0.55 : 1.2;
+    const tone = ally ? 0.86 : 1;
+    const jitter = 0.94 + Math.random() * 0.12;
 
-  /** Your own spent case hitting the ground `delay` seconds from now. */
-  private casing(kind: "brass" | "hull", delay: number) {
-    const [out, , voice] = this.spatial(undefined, 0.7, delay)!;
-    voice.end = this.play(out, kind, this.ctx!.currentTime + delay + Math.random() * 0.08);
+    // Crack: very short bright noise.
+    const crack = this.noiseSource(t, 0.05);
+    const hp = ctx.createBiquadFilter();
+    hp.type = "highpass";
+    hp.frequency.value = 2400 * v.pitch * jitter * (ally ? 0.75 : local ? 1 : 1.15);
+    const cg = ctx.createGain();
+    this.env(cg, t, 0.9 * v.crack * gainMul * crackMul, 0.001, 0.045);
+    crack.connect(hp).connect(cg).connect(out);
+
+    // Body: band-limited noise burst.
+    const body = this.noiseSource(t, v.length);
+    const bp = ctx.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.value = 900 * v.pitch * jitter * tone;
+    bp.Q.value = 0.7;
+    const bg = ctx.createGain();
+    this.env(bg, t, 1.1 * v.body * gainMul, 0.002, v.length);
+    body.connect(bp).connect(bg).connect(out);
+
+    // Thump: pitched-down sine for weight.
+    const osc = ctx.createOscillator();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(140 * v.pitch, t);
+    osc.frequency.exponentialRampToValueAtTime(38, t + 0.12);
+    const og = ctx.createGain();
+    this.env(og, t, 0.9 * v.thump * gainMul, 0.002, 0.14);
+    osc.connect(og).connect(out);
+    osc.start(t);
+    osc.stop(t + 0.2);
+
+    // Boom: a low blast closing down from the muzzle, with a sub drop under it.
+    if (v.boom) {
+      const roar = this.noiseSource(t, BOOM_SECONDS);
+      const lp = ctx.createBiquadFilter();
+      lp.type = "lowpass";
+      lp.frequency.setValueAtTime(1500 * jitter * tone, t);
+      lp.frequency.exponentialRampToValueAtTime(170, t + BOOM_SECONDS * 0.8);
+      const rg = ctx.createGain();
+      this.env(rg, t, v.boom * gainMul, 0.003, BOOM_SECONDS - 0.02);
+      roar.connect(lp).connect(rg).connect(out);
+      const roll = ctx.createGain();
+      roll.gain.value = v.tail * 0.6 * far;
+      rg.connect(roll).connect(this.reverb);
+      voice.nodes.push(roll);
+      this.blip(out, "sine", 96, t, 0.75 * v.boom * gainMul, 0.003, BOOM_SECONDS - 0.1, 30);
+    }
+
+    // Echo off the village walls.
+    const send = ctx.createGain();
+    send.gain.value = v.tail * (0.5 + Math.min(1, dist / 60)) * far;
+    bg.connect(send).connect(this.reverb);
+    voice.nodes.push(send);
   }
 
   /** The hammer falling on an empty chamber. */
   dryFire() {
-    if (!this.ctx) return;
-    this.play(this.spatial(undefined, 0.2)![0], "dryFire", this.ctx.currentTime);
+    const ctx = this.ctx;
+    if (!ctx) return;
+    this.clack(this.spatial(undefined, 0.1)![0], ctx.currentTime, [3000, 0.24, 520]);
   }
 
   click(freq = 2000, level = 0.3, pos?: V3, delay = 0) {
@@ -475,18 +459,24 @@ export class AudioEngine {
     return voice;
   }
 
+  /** Metal parts meeting: a bright clack, the ring above it and a short thud through the gun. */
+  private clack(out: AudioNode, t: number, [freq, level, thud]: Clack) {
+    this.burst(out, "bandpass", freq, 2.5, t, level, 0.001, 0.035);
+    this.burst(out, "bandpass", freq * 2.3, 5, t + 0.004, level * 0.5, 0.001, 0.02);
+    this.blip(out, "triangle", thud, t, level * 0.6, 0.002, 0.05, thud * 0.6);
+  }
+
   /** The pump or bolt worked after a shot, in time with the hands. Other guns make no sound here. */
   cycle(weapon: WeaponId, pos?: V3) {
     const ctx = this.ctx;
     const action = ACTIONS[weapon], strokes = cycleStrokes(weapon);
     if (!ctx || !action || !strokes) return;
-    const route = this.spatial(pos, strokes[1] + 0.3);
+    const route = this.spatial(pos, strokes[1] + 0.1);
     if (!route) return;
     const [out, , voice] = route;
     if (!pos) this.working = voice;
-    strokes.forEach((at, i) => this.play(out, action[i], ctx.currentTime + at));
-    // The hull or case leaves as the action opens. It is in the air by then: putting the gun away doesn't stop it.
-    if (!pos && weapon !== "pistol") this.casing(weapon === "shotgun" ? "hull" : "brass", strokes[0] + CASE_FALL);
+    this.clack(out, ctx.currentTime + strokes[0], action[0]);
+    this.clack(out, ctx.currentTime + strokes[1], action[1]);
   }
 
   /** The gun left the hands (swapped, reloading, dead): nothing still scheduled on it plays. */
@@ -495,72 +485,101 @@ export class AudioEngine {
     this.working = null;
   }
 
-  /** `need`: rounds the reload puts in (the revolver clicks once for each). Your own is cut short when the gun leaves the hands. */
+  /** Each shell seating in the port, then the pump chambering the first. */
+  private shotgunReload(durationS: number) {
+    const ctx = this.ctx;
+    const action = ACTIONS.shotgun;
+    if (!ctx || !action) return;
+    const [out, , voice] = this.spatial(undefined, durationS + 0.1)!;
+    this.working = voice;
+    const t = ctx.currentTime;
+    for (const at of SHOTGUN_RELOAD_CUES.shells) this.clack(out, t + durationS * at, SHELL_IN);
+    SHOTGUN_RELOAD_CUES.rack.forEach((at, i) => this.clack(out, t + durationS * at, action[i]));
+  }
+
+  /** `need`: rounds the reload puts in (the revolver clicks once for each). */
   reload(weapon: WeaponId, durationS: number, pos?: V3, need = WEAPONS[weapon].mag) {
+    if (weapon === "shotgun") return this.shotgunReload(durationS);
+    if (weapon === "pistol") {
+      const clicks = roundSeats(need).map((at) => this.click(2100, 0.3, pos, durationS * at)).filter((v) => !!v);
+      // Your own reload's clicks can be cut short: a shot stops it with the rounds still to come.
+      if (!pos && clicks.length) this.working = { ...clicks[0], nodes: clicks.flatMap((v) => v.nodes) };
+      return;
+    }
+    // On the beats of the clip in handling.ts: the magazine dropping out, the fresh one going in
+    // and seating, the charging handle hauled back and let go.
     const ctx = this.ctx;
     if (!ctx) return;
-    const route = this.spatial(pos, durationS + 0.2);
+    const route = this.spatial(pos, durationS);
     if (!route) return;
     const [out, , voice] = route;
     if (!pos) this.working = voice;
-    const cue = (at: number, sound: SoundName, level = 1) => this.play(out, sound, ctx.currentTime + at, level);
-    if (weapon === "shotgun") {
-      // Each shell seating in the port, then the pump chambering the first.
-      for (const at of SHOTGUN_RELOAD_CUES.shells) cue(durationS * at, "shellIn");
-      SHOTGUN_RELOAD_CUES.rack.forEach((at, i) => cue(durationS * at, ACTIONS.shotgun![i]));
-    } else if (weapon === "pistol") {
-      const full = WEAPONS.pistol.reloadMs / 1000;
-      cue(HALF_COCK * full, "cockHalf", 0.35);
-      for (const at of roundSeats(need)) cue(durationS * at, "roundIn");
-      cue(durationS - FULL_COCK * full, "cockFull", 0.4);
-    } else for (const [at, sound, level] of weapon === "sniper" ? SNIPER_CUES : MAG_CUES) cue(durationS * at, sound, level);
+    const t = ctx.currentTime;
+    this.clack(out, t + durationS * 0.2, [1500, 0.12, 190]);
+    this.burst(out, "bandpass", 2100, 1.2, t + durationS * 0.2 + 0.02, 0.07, 0.01, 0.07);
+    this.burst(out, "bandpass", 1700, 1.2, t + durationS * 0.6, 0.06, 0.015, 0.04);
+    this.clack(out, t + durationS * 0.635, [950, 0.17, 150]);
+    this.clack(out, t + durationS * 0.83, [2600, 0.12, 300]);
+    this.clack(out, t + durationS * 0.862, [1800, 0.17, 240]);
   }
 
   /**
-   * A blade cutting the air, loudest as it passes its mark: a quick light swish for the knife,
-   * longer and deeper for the katana, with the faint ring of its edge. Without `pos` it is your own.
+   * A blade cutting the air: a quick swish rising through the band, longer and deeper for the
+   * katana, with the faint ring of its edge. Without `pos` it is your own.
    */
   swing(weapon: WeaponId, pos?: V3, swing = 0, heavy = false) {
     const ctx = this.ctx;
     if (!ctx) return;
-    const at = cutContact(weapon, swing, heavy) * swingSeconds(weapon, heavy, swing);
-    const route = this.spatial(pos, at + 0.6);
+    const route = this.spatial(pos, 0.45);
     if (!route) return;
-    const name = weapon === "katana" ? (heavy ? "cutKatanaHeavy" : "cutKatana") : heavy ? "cutKnifeHeavy" : "cutKnife";
-    route[2].end = this.play(route[0], name, ctx.currentTime + at, 1, 0.93 + Math.random() * 0.14);
+    const [out] = route;
+    const katana = weapon === "katana", vary = (heavy ? 0.76 : 0.9) + Math.random() * 0.2;
+    const t = ctx.currentTime + Math.max(0, cutContact(weapon, swing, heavy) - 0.17) * swingSeconds(weapon, heavy, swing);
+    this.whoosh(out, t, katana ? 0.3 : 0.17, (katana ? 650 : 1300) * vary, (katana ? 2600 : 4400) * vary, katana ? 1.5 : 2.2, katana ? 0.55 : 0.4);
+    if (katana) this.blip(out, "sine", 2300 * vary, t + 0.05, 0.018, 0.05, 0.25, 3000 * vary);
   }
 
-  /** A blade landing: a wet, solid blow through cloth, and from behind a heavier one driven to the hilt. */
+  /** A blade landing: a chop through cloth, and under a backstab a heavier, deeper blow. */
   slash(backstab: boolean, pos?: V3) {
     const ctx = this.ctx;
     if (!ctx) return;
-    const route = this.spatial(pos, 0.5);
-    if (route) this.play(route[0], backstab ? "backstab" : "stab", ctx.currentTime + 0.02);
+    const route = this.spatial(pos, 0.3);
+    if (!route) return;
+    const [out] = route;
+    const t = ctx.currentTime + 0.02, vary = 0.9 + Math.random() * 0.2;
+    this.burst(out, "bandpass", 1500 * vary, 0.9, t, 0.55, 0.002, 0.07);
+    this.burst(out, "lowpass", 360 * vary, 0.7, t, backstab ? 1.5 : 0.8, 0.003, backstab ? 0.2 : 0.11);
+    this.blip(out, "sine", backstab ? 105 : 145, t, 0.003, 0.085, 0.23, 62);
+    this.burst(out, "highpass", 5200, 0.6, t, 0.22, 0.001, 0.03);
   }
 
-  /** One beat of a blade's flourish. They come up to five a second, so no two are alike in pitch or weight. */
-  bladeCue(cue: BladeCue, weapon: WeaponId = "knife") {
+  bladeCue(cue: BladeCue) {
     const ctx = this.ctx;
     if (!ctx) return;
-    const katana = weapon === "katana";
-    const name = cue === "air" ? (katana ? "sweep" : "spin") : cue === "latch" ? (katana ? "seat" : "latch") : "clack";
-    this.play(this.spatial(undefined, 0.6)![0], name, ctx.currentTime, 0.75 + Math.random() * 0.35, 0.94 + Math.random() * 0.12);
+    const out = this.spatial(undefined, 0.4)![0], t = ctx.currentTime;
+    if (cue === "air") this.whoosh(out, t, 0.18, 1700, 4900, 1.4, 0.18);
+    else this.clack(out, t, cue === "latch" ? [4200, 0.16, 700] : [3200, 0.11, 550]);
   }
 
-  /** A blade comes to hand: the katana leaves its scabbard. (The balisong's own draw clicks it open, a cue at a time.) */
+  /** A blade comes to hand: the balisong's latch clicks as it flicks open; the katana leaves its scabbard. */
   bladeDraw(weapon: WeaponId) {
-    if (!this.ctx || weapon !== "katana") return;
-    const [out, , voice] = this.spatial(undefined, 1.4)!;
-    this.working = voice;
-    this.play(out, "unsheathe", this.ctx.currentTime, 1, 1);
+    const ctx = this.ctx;
+    if (!ctx || weapon !== "katana") return;
+    const t = ctx.currentTime;
+    const out = this.spatial(undefined, 0.5)![0];
+    this.whoosh(out, t, 0.32, 2500, 5200, 3, 0.16);
+    this.clack(out, t + 0.33, [3400, 0.08, 500]);
   }
 
   /** One gun put away and the other brought up: cloth and sling, then the hands closing on it. */
-  switchWeapon(weapon: WeaponId = "ar") {
-    if (!this.ctx) return;
-    const [out, , voice] = this.spatial(undefined, 0.5)!;
-    this.working = voice;
-    this.play(out, weapon === "pistol" ? "drawPistol" : "drawLong", this.ctx.currentTime);
+  switchWeapon() {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const t = ctx.currentTime;
+    const out = this.spatial(undefined, 0.3)![0];
+    this.burst(out, "bandpass", 700, 0.8, t, 0.09, 0.03, 0.1);
+    this.clack(out, t + 0.1, [1300, 0.09, 200]);
+    this.clack(out, t + 0.17, [2400, 0.06, 320]);
   }
 
   /**
@@ -570,11 +589,23 @@ export class AudioEngine {
   footstep(stone: boolean, pos?: V3, level = 0.18, gait = 0.5) {
     const ctx = this.ctx;
     if (!ctx) return;
-    const route = this.spatial(pos, 0.2);
+    const t = ctx.currentTime;
+    const route = this.spatial(pos, 0.14);
     if (!route) return;
-    route[0].gain.value = level * FOOTSTEP_LEVEL * STEP_GAIN;
-    const pace = gait < 0.25 ? "Creep" : gait < 0.75 ? "Walk" : "Run";
-    this.play(route[0], `${stone ? "stone" : "earth"}${pace}`, ctx.currentTime, 1, 0.92 + Math.random() * 0.16);
+    const [out] = route;
+    level *= FOOTSTEP_LEVEL;
+    const weight = 0.7 + gait * 0.6, vary = 0.88 + Math.random() * 0.24;
+    this.blip(out, "sine", (stone ? 170 : 130) * vary, t, level * 0.22 * weight, 0.003, 0.045, 70);
+    this.burst(out, "lowpass", (stone ? 520 : 380) * vary, 0.8, t, level * 1.1 * weight, 0.003, stone ? 0.045 : 0.065);
+    if (stone) {
+      this.burst(out, "bandpass", 1500 * vary + Math.random() * 500, 1.3, t + 0.004, level * 1.5, 0.001, 0.03);
+      this.burst(out, "highpass", 3600, 0.7, t + 0.006, level * 0.3 * weight, 0.001, 0.012);
+    } else {
+      for (let i = 0; i < 3; i++) {
+        this.burst(out, "bandpass", 650 + Math.random() * 750, 0.9, t + 0.004 + i * (0.011 + Math.random() * 0.01), level * 1.1, 0.002, 0.04);
+      }
+    }
+    if (gait > 0.2) this.burst(out, "bandpass", stone ? 1150 * vary : 560 * vary, 1, t + 0.05 + (1 - gait) * 0.03, level * 0.6, 0.004, 0.035);
   }
 
   /** Landing: both feet taking the weight, and the kit settling a moment after a hard one. */
@@ -684,11 +715,18 @@ export class AudioEngine {
     const ctx = this.ctx;
     if (!ctx) return;
     const whine = !ground && Math.random() < 0.18;
-    const route = this.spatial(pos, whine ? 0.5 : 0.2);
+    const route = this.spatial(pos, whine ? 0.4 : 0.12);
     if (!route) return;
-    const t = ctx.currentTime;
-    this.play(route[0], ground ? "hitGround" : "hitWall", t, 1, 0.88 + Math.random() * 0.24);
-    if (whine) this.play(route[0], "ricochet", t + 0.01, 1, 0.9 + Math.random() * 0.2);
+    const [out] = route;
+    const t = ctx.currentTime, vary = 0.85 + Math.random() * 0.3;
+    this.burst(out, "bandpass", (ground ? 900 : 2300) * vary, 1.1, t, 1.1, 0.001, ground ? 0.05 : 0.025);
+    this.burst(out, "lowpass", (ground ? 300 : 520) * vary, 0.8, t, ground ? 1.6 : 0.45, 0.002, 0.06);
+    if (!ground) this.burst(out, "highpass", 4500, 0.7, t + 0.002, 0.2, 0.001, 0.015);
+    if (whine) {
+      const from = 2600 + Math.random() * 1800;
+      this.blip(out, "sine", from, t + 0.01, 0.07, 0.01, 0.3, from * 0.45);
+      this.blip(out, "sine", from * 1.51, t + 0.01, 0.025, 0.01, 0.2, from * 0.7);
+    }
   }
 
   /**
@@ -710,8 +748,26 @@ export class AudioEngine {
 
   /** A hit on someone else, confirmed: a dry tick you can count, with a struck-helmet knock for the head. */
   hitmarker(head: boolean) {
-    if (!this.ctx) return;
-    this.play(this.spatial(undefined, 0.3)![0], head ? "hitHead" : "hitBody", this.ctx.currentTime);
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const t = ctx.currentTime;
+    const o = ctx.createOscillator();
+    o.type = "triangle";
+    o.frequency.setValueAtTime(head ? 2600 : 1500, t);
+    if (!head) o.frequency.exponentialRampToValueAtTime(1050, t + 0.05);
+    const g = ctx.createGain();
+    this.env(g, t, head ? 0.26 : 0.22, 0.001, head ? 0.05 : 0.04);
+    const out = this.spatial(undefined, head ? 0.25 : 0.1)![0];
+    o.connect(g).connect(out);
+    o.start(t);
+    o.stop(t + 0.08);
+    this.burst(out, "bandpass", head ? 3400 : 2400, 2, t, head ? 0.2 : 0.32, 0.0005, 0.014);
+    // A headshot knocks like a struck helmet, damped short, so it can't be mistaken for a body hit.
+    if (head) {
+      this.blip(out, "sine", 2200, t + 0.004, 0.15, 0.001, 0.11);
+      this.blip(out, "sine", 3300, t + 0.004, 0.04, 0.001, 0.06);
+      this.blip(out, "triangle", 420, t + 0.004, 0.1, 0.002, 0.07, 260);
+    }
   }
 
   /** A kill streak refilled the shield: a bright charge rising to a held fifth. */
@@ -730,7 +786,7 @@ export class AudioEngine {
     const ctx = this.ctx;
     if (!ctx) return;
     const t = ctx.currentTime + 0.001;
-    this.play(this.spatial(undefined, 0.3)![0], "kill", t);
+    this.click(3200, 0.12);
     const tone = (frequency: number, delay: number, level: number, decay: number, type: OscillatorType) => {
       const start = t + delay;
       const osc = ctx.createOscillator();
@@ -771,13 +827,43 @@ export class AudioEngine {
   explosion(pos: V3) {
     const ctx = this.ctx;
     if (!ctx) return;
-    const route = this.spatial(pos, 1.5);
+    const t = ctx.currentTime;
+    const route = this.spatial(pos, 2.4);
     if (!route) return;
-    const [out, dist] = route, far = this.farTrim(dist), t = ctx.currentTime;
-    out.gain.value = far * BLAST_LEVEL;
+    const [out, dist, voice] = route;
+    const far = this.farTrim(dist);
+    out.gain.value = far;
+    // The detonation's own crack and punch, ahead of the roar.
+    this.burst(out, "highpass", 1800, 0.7, t, 0.9, 0.001, 0.04);
+    this.burst(out, "bandpass", 320, 0.8, t, 1.4, 0.002, 0.16);
     if (dist < DEAFEN_RANGE) this.deafen(1 - dist / DEAFEN_RANGE);
-    this.play(out, "blast", t);
-    this.echo("blastEcho", t, (1 + Math.min(1, dist / 40)) * far * BLAST_ECHO);
+    // Blast: a bright crack that closes down into a long rumble.
+    const n = this.noiseSource(t, 2.3);
+    const lp = ctx.createBiquadFilter();
+    lp.type = "lowpass";
+    lp.frequency.setValueAtTime(4200, t);
+    lp.frequency.exponentialRampToValueAtTime(160, t + 1.6);
+    const g = ctx.createGain();
+    this.env(g, t, 2, 0.003, 2);
+    n.connect(lp).connect(g).connect(out);
+    // Sub thump, and a second, lower one for weight.
+    for (const [from, to, level, decay] of [[75, 24, 1.6, 1.1], [48, 18, 1.2, 1.6]]) {
+      const o = ctx.createOscillator();
+      o.type = "sine";
+      o.frequency.setValueAtTime(from, t);
+      o.frequency.exponentialRampToValueAtTime(to, t + decay * 0.9);
+      const og = ctx.createGain();
+      this.env(og, t, level, 0.004, decay);
+      o.connect(og).connect(out);
+      o.start(t);
+      o.stop(t + decay + 0.1);
+    }
+    // Debris pattering down after the blast.
+    for (let i = 0; i < 5; i++) this.click(600 + Math.random() * 900, 0.12, pos, 0.35 + Math.random() * 0.6);
+    const send = ctx.createGain();
+    send.gain.value = (1 + Math.min(1, dist / 40)) * far;
+    g.connect(send).connect(this.reverb);
+    voice.nodes.push(send);
   }
 
   /**
@@ -801,9 +887,8 @@ export class AudioEngine {
   /** A grenade striking the map: a metal clink you can place by ear, louder the harder it hit. */
   grenadeHit(pos: V3, speed: number) {
     const level = Math.min(0.45, 0.14 + speed * 0.025);
-    if (!this.ctx) return;
-    const route = this.spatial(pos, 0.3);
-    if (route) this.play(route[0], "clink", this.ctx.currentTime, level, 0.92 + Math.random() * 0.16);
+    this.click(1500 + Math.random() * 500, level, pos);
+    this.click(3100 + Math.random() * 700, level * 0.55, pos, 0.012);
   }
 
   /** A cooked grenade's fuse ticking in hand, quicker and higher in its last second. */
@@ -813,7 +898,8 @@ export class AudioEngine {
 
   /** The pin coming out: a cooked grenade's fuse is burning. */
   grenadePin() {
-    if (this.ctx) this.play(this.spatial(undefined, 0.3)![0], "pin", this.ctx.currentTime);
+    this.click(2600, 0.3);
+    this.click(4200, 0.18, undefined, 0.06);
   }
 
   /** The arm coming over and the lever springing off as the grenade leaves the hand. */
@@ -823,7 +909,7 @@ export class AudioEngine {
     const t = ctx.currentTime;
     const out = this.spatial(undefined, 0.3)![0];
     this.whoosh(out, t, 0.2, 500, 1700, 0.9, 0.11);
-    this.play(out, "lever", t + 0.05);
+    this.clack(out, t + 0.05, [3000, 0.09, 600]);
   }
 
   ui() {

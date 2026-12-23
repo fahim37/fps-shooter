@@ -495,7 +495,7 @@ export class LocalPlayer {
     const heavyPressed = input.consume("HeavyAttack");
     if (def.melee && (heavyPressed || (!input.touch && input.ads))) this.tryMelee(now, true);
     else if (firing) this.tryFire(now);
-    if (def.melee) this.playBladeCues(now);
+    if (this.weapon === "knife") this.playBladeCues(now);
     // An empty magazine always reloads by itself (startReload waits out weapon switches).
     if (this.ammo[this.weapon].mag === 0 && !this.reloading && !this.grenadeAt && !this.emote) this.startReload(now);
 
@@ -678,7 +678,7 @@ export class LocalPlayer {
     this.sendPose();
     audio.stopWorking();
     if (WEAPONS[w].melee) audio.bladeDraw(w);
-    else audio.switchWeapon(w);
+    else audio.switchWeapon();
   }
 
   startReload(now: number) {
@@ -894,7 +894,7 @@ export class LocalPlayer {
       : (now - this.inspectAt) / (1000 * inspectSeconds(this.weapon, this.trick));
     while (this.cueIndex < cues.length && cues[this.cueIndex][0] <= phase) {
       const [at, cue] = cues[this.cueIndex++];
-      if (phase - at < 0.18) audio.bladeCue(cue, this.weapon);
+      if (phase - at < 0.18) audio.bladeCue(cue);
     }
   }
 

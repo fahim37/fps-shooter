@@ -12,29 +12,29 @@ export const VIEWMODEL_FOV = 58;
 
 /**
  * Where each weapon is held at the hip, in view space: [x, y, z, pitch, yaw, roll] as in
- * handling.ts. Set so both hands show and the barrel leads the eye to the crosshair. Blades only
+ * handling.ts. Set out to the lower right, clear of the middle of the view, the barrel leading the eye toward the crosshair. Blades only
  * keep an origin here: their clips say the rest (blades.ts).
  */
 export const VIEW_HOLD: Record<WeaponId, Six> = {
-  ar: [0.13, -0.17, -0.3, 0.07, 0.1, 0],
-  smg: [0.12, -0.16, -0.29, 0.07, 0.1, 0],
-  shotgun: [0.12, -0.16, -0.34, 0.06, 0.09, 0],
-  sniper: [0.125, -0.165, -0.32, 0.06, 0.09, 0],
-  pistol: [0.125, -0.128, -0.42, 0.05, 0.08, 0.03],
+  ar: [0.185, -0.2, -0.33, 0.06, 0.085, 0],
+  smg: [0.175, -0.19, -0.32, 0.06, 0.085, 0],
+  shotgun: [0.172, -0.187, -0.36, 0.055, 0.08, 0],
+  sniper: [0.18, -0.195, -0.34, 0.055, 0.08, 0],
+  pistol: [0.16, -0.142, -0.43, 0.045, 0.07, 0.03],
   knife: [0.13, -0.21, -0.4, 0, 0, 0],
   katana: [0.15, -0.25, -0.3, 0, 0, 0],
 };
 
 /**
- * How each is carried at a run, in the same terms: long guns across the chest with the muzzle up to the
- * left, clear of the middle of the view; the revolver tucked in and pointed down and away. Blades keep their hold.
+ * How each is carried at a run, in the same terms: low in the right-hand corner with the muzzle down,
+ * so a run leaves the view ahead open. Blades keep their hold.
  */
 export const VIEW_RUN: Record<WeaponId, Six> = {
-  ar: [0.155, -0.2, -0.36, 0.33, 0.9, 0.16],
-  smg: [0.145, -0.195, -0.36, 0.33, 0.9, 0.16],
-  shotgun: [0.15, -0.205, -0.39, 0.38, 0.86, 0.16],
-  sniper: [0.14, -0.215, -0.38, 0.42, 0.84, 0.2],
-  pistol: [0.11, -0.142, -0.42, -0.36, 0.66, 0.24],
+  ar: [0.2, -0.255, -0.33, -0.22, 0.34, -0.02],
+  smg: [0.19, -0.245, -0.32, -0.22, 0.34, -0.02],
+  shotgun: [0.19, -0.235, -0.36, -0.2, 0.32, -0.02],
+  sniper: [0.195, -0.255, -0.34, -0.2, 0.32, -0.02],
+  pistol: [0.17, -0.185, -0.42, -0.36, 0.4, 0.12],
   knife: [0.125, -0.212, -0.4, -0.1, 0.12, 0.05],
   katana: [0.145, -0.256, -0.3, -0.08, 0.1, 0.06],
 };
